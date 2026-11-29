@@ -518,6 +518,9 @@ class TransformerConfig(ModelParallelConfig):
     layer_by_layer_schedule: bool = False
     """Use layer-major execution with per-layer activation checkpointing in the PP=1 schedule."""
 
+    layer_by_layer_cuda_graph_level: Literal[0, 1, 2, 3] = 0
+    """Capture the iteration (1), layer phase (2), or microbatch phase (3)."""
+
     layer_by_layer_activation_offload: bool = False
     """Save layer-by-layer checkpoint boundary activations in pinned CPU memory."""
 

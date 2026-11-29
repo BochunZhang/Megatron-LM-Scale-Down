@@ -8,6 +8,7 @@ from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from weakref import ref
 
@@ -107,6 +108,97 @@ def _forward_step(data_iterator, model, *, return_schedule_plan=False):
     for layer in range(plan.num_layers()):
         hidden_states = plan.forward_layer(layer, hidden_states)
     return plan.postprocess(hidden_states), loss_func
+
+
+@pytest.mark.parametrize("level", [1, 2, 3])
+def test_layer_graph_warmup_matches_eager_optimizer_step(level, monkeypatch):
+    class DecoderLayer(nn.Linear):
+        def forward(self, hidden_states, **kwargs):
+            return super().forward(hidden_states).tanh(), None
+
+    class Plan(_Plan):
+        attention_mask = rotary_pos_emb = packed_seq_params = None
+
+        def forward_layer(self, index, hidden_states, *, checkpoint_part=None):
+            return self.layer_module(index)(hidden_states)[0]
+
+    class CpuWarmup(schedules.LayerByLayerCudaGraphs):
+        def __init__(self, *, level, warmup_steps, nvme):
+            self.level = level
+            self.warmup_steps = warmup_steps
+            self.steps = self._step_replays = 0
+            self.activation_store = None
+            self._gradients = {}
+
+        def run_iteration(self, data_iterator, make_plans, run, **kwargs):
+            return run(make_plans(data_iterator))
+
+    def forward_step(iterator, model, *, return_schedule_plan):
+        assert return_schedule_plan
+        mb, tokens = next(iterator)
+        plan = Plan(model, mb, tokens)
+
+        def loss(output):
+            value = output.sum()
+            return value, output.new_tensor(tokens.numel(), dtype=torch.int), {"loss": value.detach()}
+
+        return plan, loss
+
+    def submit_gradients(params, gradients):
+        for param, gradient in zip(params, gradients, strict=True):
+            param.grad = gradient.clone()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(schedules, "LayerByLayerCudaGraphs", CpuWarmup)
+    fsdp = SimpleNamespace(
+        layer_by_layer_cpu_optimizer=False,
+        cpu_offload_grad=False,
+        cpu_offload_optimizer=False,
+        ddp_config=SimpleNamespace(
+            fsdp_layer_by_layer_overlap_cpu_optimizer=False, megatron_fsdp_cuda_graph_mode=level == 1
+        ),
+        param_and_grad_buffer=SimpleNamespace(
+            weight_alloc=SimpleNamespace(_assign_cuda_graph_slots=lambda: None), copy_scheduler=None
+        ),
+        _replace_param_with_raw_if_needed=lambda: None,
+        layer_by_layer_unit=lambda *args, **kwargs: nullcontext(),
+        pre_backward=lambda: None,
+        post_backward=lambda: None,
+        submit_layer_by_layer_gradients=submit_gradients,
+    )
+    monkeypatch.setattr(schedules, "find_megatron_fsdp", lambda model: fsdp)
+
+    model = _Model(
+        TransformerConfig(
+            num_layers=2, hidden_size=4, num_attention_heads=1, hidden_dropout=0, attention_dropout=0
+        )
+    )
+    model.layers = nn.ModuleList(DecoderLayer(4, 4) for _ in model.layers)
+    reference = deepcopy(model)
+    model.config.layer_by_layer_cuda_graph_level = level
+    batches = tuple(torch.tensor(tokens) for tokens in ((1, 2), (3, 4), (5, 6)))
+    group = SimpleNamespace(size=lambda: 1)
+    pg_collection = SimpleNamespace(pp=group, cp=group, dp=group)
+    actual_losses = layer_by_layer_forward_backward_no_pipelining(
+        forward_step_func=forward_step, data_iterator=iter(enumerate(batches)), model=model,
+        num_microbatches=len(batches), seq_length=2, micro_batch_size=1, pg_collection=pg_collection,
+    )
+    expected_losses = []
+    for mb, tokens in enumerate(batches):
+        plan, loss_func = forward_step(iter(((mb, tokens),)), reference, return_schedule_plan=True)
+        hidden = plan.preprocess()
+        for index in range(plan.num_layers()):
+            hidden = plan.forward_layer(index, hidden)
+        loss, _ = forward_step_calc_loss(
+            reference, plan.postprocess(hidden), loss_func, reference.config, None, False,
+            len(batches), expected_losses, cp_group_size=1, is_last_stage=True,
+        )
+        loss.backward()
+
+    torch.testing.assert_close(actual_losses, expected_losses)
+    for trained in (model, reference):
+        torch.optim.SGD(trained.parameters(), lr=0.1).step()
+    torch.testing.assert_close(model.state_dict(), reference.state_dict())
 
 
 @pytest.mark.parametrize("balancing", ["global_aux_loss", "quantile_balancing"])
@@ -614,6 +706,51 @@ def mock_deepspeed_aio(monkeypatch, nvme_operations):
         sys.modules, "deepspeed.ops.op_builder", SimpleNamespace(AsyncIOBuilder=lambda: builder)
     )
     return nvme_operations
+
+
+def test_async_activation_swap_waits_for_dma_and_owns_read_buffer(
+    tmp_path, monkeypatch, mock_nvme_aio
+):
+    allocate = torch.empty
+
+    def allocate_on_cpu(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return allocate(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", allocate_on_cpu)
+    monkeypatch.setattr(torch.cuda.nvtx, "range", lambda label: nullcontext())
+    module = fine_grained_activation_offload
+    swap = module._LayerByLayerNVMeActivations(str(tmp_path))
+    d2h_done = Event()
+    writer_waiting = Event()
+
+    def wait_for_d2h():
+        writer_waiting.set()
+        assert d2h_done.wait(timeout=5)
+
+    source = torch.arange(4, dtype=torch.float32)
+    readiness = SimpleNamespace(synchronize=wait_for_d2h)
+    h2d_waits = []
+    copied = SimpleNamespace(synchronize=lambda: h2d_waits.append("h2d"))
+
+    try:
+        saved = swap.queue_write((0, 0, 0), module._HostActivation(source.device, source, readiness))
+        assert writer_waiting.wait(timeout=5)
+        assert not saved.done()
+        assert not any(op == "submit_write" for op, _ in mock_nvme_aio)
+        d2h_done.set()
+        assert saved.result(timeout=5).offset == 0
+
+        value = swap.reload(
+            saved, copy_to_device=lambda device, host: module._DeviceActivation(host.clone(), copied)
+        )
+        torch.testing.assert_close(value, source)
+        assert not h2d_waits
+        torch.testing.assert_close(swap.reload(saved), source)
+        assert h2d_waits == ["h2d"]
+    finally:
+        d2h_done.set()
+        swap.close()
 
 
 @pytest.mark.parametrize("backend", ["native", "deepspeed"])

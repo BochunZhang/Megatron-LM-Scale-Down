@@ -1267,6 +1267,15 @@ class MegatronFSDP(torch.nn.Module):
         self.post_backward = _root_post_backward
         self.reduce_completed_stage_gradients = _reduce_completed_stage_gradients
 
+        def submit_layer_by_layer_gradients(params, gradients):
+            # Replay writes explicit weight gradients without running AccumulateGrad's Python hooks.
+            for param, gradient in zip(params, gradients, strict=True):
+                param.grad = gradient
+            self._params_require_handle_grad.update(params)
+            _process_post_backward_gradients(params)
+
+        self.submit_layer_by_layer_gradients = submit_layer_by_layer_gradients
+
         @contextmanager
         def layer_by_layer_unit(module: nn.Module, *, backward: bool):
             """Hold one FSDP unit through a layer-major phase for all microbatches."""
