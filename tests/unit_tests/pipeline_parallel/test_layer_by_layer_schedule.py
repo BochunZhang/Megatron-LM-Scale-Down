@@ -1,5 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import ctypes
+import gc
 import os
 import sys
 from collections import Counter
@@ -15,7 +17,7 @@ from torch import nn
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from megatron.core.enums import ModelType
-from megatron.core.pipeline_parallel import fine_grained_activation_offload
+from megatron.core.pipeline_parallel import fine_grained_activation_offload, schedules
 from megatron.core.pipeline_parallel.schedules import (
     forward_backward_no_pipelining,
     forward_step_calc_loss,
@@ -26,6 +28,7 @@ from megatron.core.tensor_parallel import mappings
 from megatron.core.transformer.moe import router as router_module
 from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_layer import TransformerLayer
 
 
 class _Model(nn.Module):
@@ -60,8 +63,13 @@ class _Plan:
     def num_layers(self):
         return len(self.model.layers)
 
-    def forward_layer(self, index, hidden_states):
+    def layer_module(self, index):
+        return self.model.layers[index]
+
+    def forward_layer(self, index, hidden_states, *, checkpoint_part=None):
         self.model.layer_calls.append((index, self.microbatch, torch.is_grad_enabled()))
+        if checkpoint_part is not None:
+            return self.model.layers[index](hidden_states, layer_by_layer_checkpoint=checkpoint_part).tanh()
         return self.model.layers[index](hidden_states).tanh()
 
     def postprocess(self, hidden_states):
@@ -102,8 +110,9 @@ def _forward_step(data_iterator, model, *, return_schedule_plan=False):
 
 
 @pytest.mark.parametrize("balancing", ["global_aux_loss", "quantile_balancing"])
+@pytest.mark.parametrize("group_size", [1, 2])
 def test_layer_by_layer_moe_recompute_preserves_router_state(
-    balancing, monkeypatch, tmp_path, mock_nvme_aio
+    balancing, group_size, monkeypatch
 ):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: torch.device("cpu"))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -124,7 +133,7 @@ def test_layer_by_layer_moe_recompute_preserves_router_state(
         moe_z_loss_coeff=0.1,
         calculate_per_token_loss=False,
         cuda_graph_scope=None,
-        layer_by_layer_activation_nvme_path=str(tmp_path),
+        layer_by_layer_recompute_group_size=group_size,
     )
 
     class ExpertLayer(nn.Module):
@@ -189,6 +198,166 @@ def test_layer_by_layer_moe_recompute_preserves_router_state(
     torch.testing.assert_close(model.state_dict(), baseline.state_dict())
 
 
+@pytest.mark.parametrize("recompute,group_size", [
+    ("full", 2), ("full", 4), ("attention", 1), ("mlp", 1), ("attention-mlp", 1),
+])
+def test_layer_by_layer_checkpoint_policies_preserve_rng_and_gradients(recompute, group_size):
+    class Layer(nn.Module):
+        _nvtx_fwd_label = "test layer forward"
+        _nvtx_bwd_label = "test layer backward"
+
+        def __init__(self):
+            super().__init__()
+            self.attention = nn.Sequential(nn.Linear(4, 4), nn.Dropout(0.2))
+            self.mlp = nn.Sequential(nn.Linear(4, 4), nn.Dropout(0.3))
+            self.calls = Counter()
+
+        def _forward_attention(self, hidden_states):
+            self.calls["attention"] += 1
+            return self.attention(hidden_states), None
+
+        def _forward_mlp(self, hidden_states, *args, **kwargs):
+            self.calls["mlp"] += 1
+            return self.mlp(hidden_states)
+
+        def forward(self, hidden_states, **kwargs):
+            return TransformerLayer.forward(self, hidden_states, **kwargs)[0]
+
+    torch.manual_seed(712)
+    model = _Model()
+    model.layers = nn.ModuleList(Layer() for _ in range(3))
+    model.config.layer_by_layer_recompute = recompute
+    model.config.layer_by_layer_recompute_group_size = group_size
+    reference = deepcopy(model)
+    batches = [torch.tensor(ids) for ids in ((1, 2), (3, 4, 5), (6,))]
+    group = SimpleNamespace(size=lambda: 1)
+    pg_collection = SimpleNamespace(tp=None, pp=group, cp=group)
+
+    torch.manual_seed(902)
+    reference_plans, loss_funcs = zip(*[
+        _forward_step(iter(((mb, tokens),)), reference, return_schedule_plan=True)
+        for mb, tokens in enumerate(batches)
+    ])
+    # Match original forward layer order for dropout while retaining a normal graph.
+    values = [plan.preprocess() for plan in reference_plans]
+    for layer_index in range(len(reference.layers)):
+        values = [plan.forward_layer(layer_index, value) for plan, value in zip(reference_plans, values)]
+    expected_metrics, expected_losses = [], []
+    for plan, value, loss_func in zip(reference_plans, values, loss_funcs):
+        loss, _ = forward_step_calc_loss(
+            reference,
+            plan.postprocess(value),
+            loss_func,
+            reference.config,
+            None,
+            False,
+            len(batches),
+            expected_metrics,
+            cp_group_size=1,
+            is_last_stage=True,
+        )
+        expected_losses.append(reference.config.grad_scale_func(loss))
+    torch.autograd.backward(expected_losses)
+    expected_rng = torch.get_rng_state()
+
+    torch.manual_seed(902)
+    actual_metrics = layer_by_layer_forward_backward_no_pipelining(
+        forward_step_func=_forward_step,
+        data_iterator=iter(enumerate(batches)),
+        model=model,
+        num_microbatches=len(batches),
+        seq_length=3,
+        micro_batch_size=1,
+        pg_collection=pg_collection,
+    )
+    torch.testing.assert_close(actual_metrics, expected_metrics)
+    torch.testing.assert_close(torch.get_rng_state(), expected_rng)
+    for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(actual.grad, expected.grad, atol=1e-7, rtol=1e-5)
+
+    for index, layer in enumerate(model.layers):
+        prefix_replay = index + 1 < min((index // group_size + 1) * group_size, len(model.layers))
+        for part in ("attention", "mlp"):
+            if group_size > 1:
+                expected_calls = 2 + int(prefix_replay)
+            else:
+                expected_calls = 1 + int(recompute in (part, "attention-mlp"))
+            assert layer.calls[part] == len(batches) * expected_calls
+
+
+def test_layer_by_layer_selective_reads_live_fsdp_weight_views(monkeypatch):
+    model = _Model()
+    model.config.layer_by_layer_recompute = "selective"
+    model.config.recompute_granularity = "selective"
+    baseline = deepcopy(model)
+    current_weights = {
+        param: param.detach().clone() for layer in model.layers for param in layer.parameters()
+    }
+
+    class RebindingFSDP:
+        ddp_config = SimpleNamespace(fsdp_layer_by_layer_overlap_cpu_optimizer=False)
+        layer_by_layer_cpu_optimizer = False
+        param_and_grad_buffer = SimpleNamespace()
+
+        def _replace_param_with_raw_if_needed(self):
+            pass
+
+        def pre_backward(self):
+            pass
+
+        def post_backward(self):
+            pass
+
+        @contextmanager
+        def layer_by_layer_unit(self, unit, *, backward):
+            if backward:
+                for param in unit.parameters():
+                    param.data = current_weights[param].clone()
+            try:
+                yield
+            finally:
+                if not backward:
+                    # The gathered slot can be overwritten by the next layer.
+                    for param in unit.parameters():
+                        param.data.fill_(100)
+
+    fsdp = RebindingFSDP()
+    monkeypatch.setattr(schedules, "find_megatron_fsdp", lambda module: fsdp if module is model else None)
+    batches = [torch.tensor(ids) for ids in ((1, 2), (3, 4, 5), (6,))]
+    group = SimpleNamespace(size=lambda: 1)
+    pg_collection = SimpleNamespace(tp=None, pp=group, cp=group)
+
+    actual_losses = layer_by_layer_forward_backward_no_pipelining(
+        forward_step_func=_forward_step,
+        data_iterator=iter(enumerate(batches)),
+        model=model,
+        num_microbatches=len(batches),
+        seq_length=3,
+        micro_batch_size=1,
+        pg_collection=pg_collection,
+    )
+    expected_losses = []
+    data = iter(enumerate(batches))
+    for _ in batches:
+        output, loss_func = _forward_step(data, baseline)
+        loss, _ = forward_step_calc_loss(
+            baseline,
+            output,
+            loss_func,
+            baseline.config,
+            None,
+            False,
+            len(batches),
+            expected_losses,
+            cp_group_size=1,
+            is_last_stage=True,
+        )
+        baseline.config.grad_scale_func(loss).backward()
+    torch.testing.assert_close(actual_losses, expected_losses)
+    for actual, expected in zip(model.parameters(), baseline.parameters(), strict=True):
+        torch.testing.assert_close(actual.grad, expected.grad, atol=1e-7, rtol=1e-5)
+
+
 @pytest.fixture
 def cuda_device():
     if not torch.cuda.is_available():
@@ -197,7 +366,8 @@ def cuda_device():
         yield torch.device("cuda", torch.cuda.current_device())
 
 
-def test_layer_by_layer_checkpoint_reloads_only_the_current_group(monkeypatch):
+@pytest.mark.parametrize("policy", ["lazy", "greedy"])
+def test_layer_by_layer_checkpoint_reloads_only_the_current_group(monkeypatch, policy):
     class Stream:
         def wait_event(self, event):
             assert event.recorded
@@ -225,6 +395,9 @@ def test_layer_by_layer_checkpoint_reloads_only_the_current_group(monkeypatch):
 
         def detach(self):
             return self
+
+        def is_set_to(self, other):
+            return self is other
 
         def record_stream(self, stream):
             assert isinstance(stream, Stream)
@@ -258,13 +431,17 @@ def test_layer_by_layer_checkpoint_reloads_only_the_current_group(monkeypatch):
     monkeypatch.setattr(torch.cuda, "stream", nullcontext)
     monkeypatch.setattr(torch.cuda.nvtx, "range", nullcontext)
 
-    offload = fine_grained_activation_offload.LayerByLayerActivationOffload()
+    offload = fine_grained_activation_offload.LayerByLayerActivationOffload(policy=policy)
+    greedy = policy == "greedy"
     decoder_tags = []
     for mb in range(3):
+        tensor = Tensor(mb)
+        offload.prime(0, "transformer.0", microbatch=mb, tensor=tensor)
+        assert saved == list(range(mb + int(greedy)))
         with offload.checkpoint(0, "transformer.0", microbatch=mb):
             pack_decoder, unpack = hooks[-1]
-            decoder_tags.append(pack_decoder(Tensor(mb)))
-            assert saved == list(range(mb))
+            decoder_tags.append(pack_decoder(tensor))
+            assert saved == list(range(mb + int(greedy)))
         assert saved == list(range(mb + 1))
     assert decoder_tags == [(0, 0, 0), (1, 0, 0), (2, 0, 0)]
     output_tags = []
@@ -309,14 +486,19 @@ def nvme_operations(monkeypatch):
 
 @pytest.fixture
 def mock_nvme_aio(monkeypatch, nvme_operations):
-    def create_worker(queue_depth):
-        assert queue_depth == 16
+    from weakref import WeakValueDictionary
+
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.storage_queue import NativeStorageQueue
+
+    monkeypatch.setattr(NativeStorageQueue, "_queues", WeakValueDictionary())
+
+    def create_worker():
         return object()
 
     def submit(_worker, array, filename, write, offset):
         buffer = memoryview(array)
         assert offset % 4096 == 0 and buffer.nbytes % 4096 == 0
-        assert array.ctypes.data % os.sysconf("SC_PAGE_SIZE") == 0
+        assert ctypes.addressof(ctypes.c_char.from_buffer(buffer)) % os.sysconf("SC_PAGE_SIZE") == 0
         path = Path(filename)
         assert offset + buffer.nbytes <= path.stat().st_size
         operation = "write" if write else "read"
@@ -417,20 +599,25 @@ def test_layer_by_layer_nvme_defers_write_wait(tmp_path, monkeypatch, request, b
     try:
         offload.swap.reserve((4 if backend == "native" else 3) * 4096)
         saved_first = offload.offload((0, 0, 0), first)
-        assert [name for name, _ in operations] == ["reserve", "submit_write"]
+        if backend == "deepspeed":
+            assert [name for name, _ in operations] == ["reserve", "submit_write"]
         saved_second = offload.offload((1, 0, 0), second)
-        assert [name for name, _ in operations[1:]] == ["submit_write", "write", "submit_write"]
+        assert [name for name, _ in operations[1:3]] == ["submit_write", "write"]
         assert (saved_first.offset, saved_second.offset) == (0, 8192)
 
         # Prefetch an already written region while the second write is outstanding.
         stage = {0: SimpleNamespace(_tensors={(0, 0, 0): saved_first})}
         offload.prefetch(stage)
-        assert operations[-1][0] == "submit_read"
+        if backend == "deepspeed":
+            assert operations[-1][0] == "submit_read"
 
         # A demand read of the other key waits for its own write, then leaves the
         # prefetched data available for the first activation without rereading it.
         torch.testing.assert_close(offload.reload(saved_second), second)
-        assert [name for name, _ in operations[-4:]] == ["read", "write", "submit_read", "read"]
+        if backend == "deepspeed":
+            assert [name for name, _ in operations[-4:]] == ["read", "write", "submit_read", "read"]
+        else:
+            assert [region[1] for name, region in operations if name == "read"] == [0, 8192]
         events = list(operations)
         torch.testing.assert_close(offload.reload(saved_first), first)
         assert operations == events
@@ -440,7 +627,10 @@ def test_layer_by_layer_nvme_defers_write_wait(tmp_path, monkeypatch, request, b
         offload.prefetch(stage)
     finally:
         offload.close()
-    assert [name for name, _ in operations[-4:]] == ["submit_write", "submit_read", "write", "read"]
+    if backend == "deepspeed":
+        assert [name for name, _ in operations[-4:]] == ["submit_write", "submit_read", "write", "read"]
+    else:
+        assert [region[1] for name, region in operations if name == "read"] == [0, 8192, 0]
     reservations = [region for name, region in operations if name == "reserve"]
     if backend == "native":
         assert reservations == [(0, 4 * 4096)]
@@ -544,8 +734,28 @@ def test_layer_by_layer_native_drains_read_when_write_fails(tmp_path, monkeypatc
         saved = step._nvme.offload((0, 0, 0), value)
         step._nvme.offload((0, 1, 0), value)
         step._nvme.prefetch({0: SimpleNamespace(_tensors={(0, 0, 0): saved})})
-    assert [name for name, _ in mock_nvme_aio[-2:]] == ["submit_read", "read"]
+    assert [name for name, _ in mock_nvme_aio if name.endswith("read")] == ["submit_read", "read"]
     assert not list(tmp_path.iterdir())
+
+
+def test_layer_by_layer_rdma_cached_activation_releases_on_model_gc(tmp_path, monkeypatch):
+    from megatron.core.pipeline_parallel import rdma_ssd
+
+    closed = []
+    region = SimpleNamespace(close=lambda: closed.append(True))
+    client = SimpleNamespace(allocate=lambda size: region)
+    monkeypatch.setattr(rdma_ssd, "rdma_ssd_client", lambda: client)
+    model = nn.Module()
+    with closing(
+        fine_grained_activation_offload.LayerByLayerActivationOffload(
+            nvme_path=str(tmp_path), nvme_backend="rdma", model=model
+        )
+    ):
+        pass
+    assert not closed
+    del model
+    gc.collect()
+    assert closed == [True]
 
 
 def test_layer_by_layer_nvme_uses_separate_reusable_slots(tmp_path, monkeypatch, mock_nvme_aio):
@@ -562,7 +772,7 @@ def test_layer_by_layer_nvme_uses_separate_reusable_slots(tmp_path, monkeypatch,
 
     def track_submit(worker, buffer, path, write, offset):
         if not write:
-            read_buffers.append((buffer.ctypes.data, buffer.nbytes))
+            read_buffers.append((ctypes.addressof(ctypes.c_char.from_buffer(buffer)), buffer.nbytes))
         return submit(worker, buffer, path, write, offset)
 
     def allocate_on_cpu(*args, pin_memory=False, **kwargs):
@@ -610,13 +820,8 @@ def test_layer_by_layer_nvme_uses_separate_reusable_slots(tmp_path, monkeypatch,
             tags.append(pack(_CudaTensor(tensor)))
             empty = _CudaTensor(torch.empty(0))
             assert pack(empty) is empty
-    assert [name for name, _ in mock_nvme_aio] == [
-        "reserve",
-        "d2h",
-        "submit_write",
-        "write",
-        "d2h",
-        "submit_write",
+    assert [name for name, _ in mock_nvme_aio if name in ("reserve", "d2h")] == [
+        "reserve", "d2h", "d2h",
     ]
     with offload.backward_group(0):
         for tag, expected in zip(tags, values, strict=True):
@@ -638,9 +843,12 @@ def test_layer_by_layer_nvme_uses_separate_reusable_slots(tmp_path, monkeypatch,
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("activation_tier", ["gpu", "cpu", "nvme", "nvme_deepspeed"])
+@pytest.mark.parametrize(
+    ("activation_tier", "policy"),
+    [("gpu", "lazy"), ("cpu", "lazy"), ("cpu", "greedy"), ("nvme", "lazy"), ("nvme_deepspeed", "lazy")],
+)
 def test_layer_by_layer_schedule_matches_no_pipeline_update(
-    cuda_device, monkeypatch, tmp_path, request, activation_tier
+    cuda_device, monkeypatch, tmp_path, request, activation_tier, policy
 ):
     layer_major = get_forward_backward_func(pp_size=1, layer_by_layer=True)
     microbatch_major = get_forward_backward_func(pp_size=1)
@@ -650,6 +858,7 @@ def test_layer_by_layer_schedule_matches_no_pipeline_update(
     model = _Model().to(cuda_device)
     activation_offload = activation_tier != "gpu"
     model.config.layer_by_layer_activation_offload = activation_tier == "cpu"
+    model.config.layer_by_layer_activation_policy = policy
     if activation_tier.startswith("nvme"):
         if activation_tier == "nvme_deepspeed":
             nvme_operations = request.getfixturevalue("mock_deepspeed_aio")
@@ -747,7 +956,7 @@ def test_layer_by_layer_schedule_matches_no_pipeline_update(
     losses = run(layer_major, model)
     expected_losses = run(microbatch_major, baseline)
     expected_boundaries = (len(model.layers) + 1) * len(batches) if activation_offload else 0
-    if activation_tier == "cpu":
+    if activation_tier == "cpu" and policy == "lazy":
         expected_boundaries -= 1
     assert len(original_boundaries) == restored_boundaries == expected_boundaries
     if activation_tier.startswith("nvme"):
@@ -815,7 +1024,7 @@ def test_layer_by_layer_schedule_matches_no_pipeline_update(
         offloaded = [("transformer.0", mb) for mb in microbatches]
         offloaded.extend(
             ("transformer.1", mb)
-            for mb in (microbatches[:-1] if activation_tier == "cpu" else microbatches)
+            for mb in (microbatches[:-1] if activation_tier == "cpu" and policy == "lazy" else microbatches)
         )
         offloaded.extend(("output", mb) for mb in microbatches)
         for direction, boundaries in (
@@ -828,10 +1037,15 @@ def test_layer_by_layer_schedule_matches_no_pipeline_update(
         for stage, mb in offloaded:
             if stage == "output":
                 continue
-            forward_done = ("exit", f"fwd.microbatch.{mb}.{stage}")
             offload = f"activation offloading {stage} microbatch={mb}"
-            next_forward = ("enter", f"fwd.microbatch.{mb + 1}.{stage}")
-            end = next_forward if mb + 1 in microbatches else ("exit", f"forward.{stage}")
+            if policy == "greedy":
+                previous_stage = {"transformer.0": "embedding", "transformer.1": "transformer.0"}[stage]
+                forward_done = ("exit", f"fwd.microbatch.{mb}.{previous_stage}")
+                end = ("enter", f"fwd.microbatch.{mb}.{stage}")
+            else:
+                forward_done = ("exit", f"fwd.microbatch.{mb}.{stage}")
+                next_forward = ("enter", f"fwd.microbatch.{mb + 1}.{stage}")
+                end = next_forward if mb + 1 in microbatches else ("exit", f"forward.{stage}")
             assert (
                 nvtx_events.index(forward_done)
                 < nvtx_events.index(("enter", offload))

@@ -3576,8 +3576,17 @@ def _add_experimental_args(parser):
                        help="Accumulate reduce-scattered gradients in pinned CPU memory.")
     group.add_argument("--fsdp-cpu-optimizer", action="store_true",
                        help="Run AdamW on CPU-resident FSDP master weights.")
+    group.add_argument("--fsdp-layer-by-layer-copy-chunk-bytes", type=int, default=4 * 1024**2,
+                       help="Maximum bytes per priority CUDA copy, or zero to disable chunking.")
+    group.add_argument("--fsdp-layer-by-layer-weight-cast", default="post_step",
+                       choices=("post_step", "online"),
+                       help="Cast FSDP compute weights after optimizer update or at gather time.")
     group.add_argument("--fsdp-nvme-path", type=str,
-                       help="Local NVMe directory for DeepSpeed AIO FSDP swap files.")
+                       help="Directory for local NVMe swap, or a nonempty label for RDMA swap.")
+    group.add_argument("--fsdp-nvme-backend", choices=("native", "rdma"), default="native",
+                       help="Use native direct I/O or a paired RDMA SSD service.")
+    group.add_argument("--fsdp-nvme-optimizer-only", action="store_true",
+                       help="Swap FP32 master weights and Adam moments, leaving gradients in host memory.")
 
     return parser
 

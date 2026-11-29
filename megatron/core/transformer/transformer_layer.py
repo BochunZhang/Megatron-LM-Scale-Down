@@ -758,13 +758,37 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 args = (hidden_states, *args[1:])
             else:
                 kwargs["hidden_states"] = hidden_states
-        hidden_states, context = self._forward_attention(*args, **kwargs)
-        output = self._forward_mlp(
-            hidden_states,
-            kwargs.get("inference_context", None),
-            padding_mask=kwargs.get("padding_mask", None),
-            packed_seq_params=kwargs.get("packed_seq_params", None),
-        )
+        checkpoint_part = kwargs.pop("layer_by_layer_checkpoint", None)
+        if checkpoint_part is None:
+            hidden_states, context = self._forward_attention(*args, **kwargs)
+            output = self._forward_mlp(
+                hidden_states,
+                kwargs.get("inference_context", None),
+                padding_mask=kwargs.get("padding_mask", None),
+                packed_seq_params=kwargs.get("packed_seq_params", None),
+            )
+        else:
+            # Capture metadata only so the checkpoint does not keep the layer
+            # input alive through the Python closure.
+            attention_args = args[1:]
+            positional_input = bool(args)
+            kwargs.pop("hidden_states", None)
+
+            def forward_attention(value):
+                if positional_input:
+                    return self._forward_attention(value, *attention_args, **kwargs)
+                return self._forward_attention(hidden_states=value, **kwargs)
+
+            def forward_mlp(value):
+                return self._forward_mlp(
+                    value,
+                    kwargs.get("inference_context", None),
+                    padding_mask=kwargs.get("padding_mask", None),
+                    packed_seq_params=kwargs.get("packed_seq_params", None),
+                )
+
+            hidden_states, context = checkpoint_part(forward_attention, hidden_states, "attention")
+            output = checkpoint_part(forward_mlp, hidden_states, "mlp")
         if nvtx_bwd:
             nvtx_backward_range_begin_at(output, self._nvtx_bwd_label)
         nvtx_range_pop(self._nvtx_fwd_label)

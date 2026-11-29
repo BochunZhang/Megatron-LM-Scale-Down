@@ -6,7 +6,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, Iterator, Literal, NamedTuple, Optional, Tuple
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary, finalize
 
 import torch
 from torch.autograd.graph import saved_tensors_hooks
@@ -860,41 +860,54 @@ class _NVMeActivation(NamedTuple):
 
 
 class _NativeActivationAIOHandle:
-    """Expose the activation scheduler's async I/O interface on a native worker."""
+    """Expose native or emulated swap through the same async interface."""
 
-    def __init__(self) -> None:
-        try:
-            from megatron_nvme_aio import create_worker, submit, wait
-        except ImportError as error:
-            raise RuntimeError(
-                "Native layer-by-layer NVMe activations require the updated megatron_nvme_aio "
-                "extension. Rebuild and install Megatron-LM's src/nvme/deepspeed."
-            ) from error
-        self._worker = create_worker(16)
-        self._submit = submit
-        self._wait = wait
+    def __init__(self, queue=None, *, region=None) -> None:
+        self._queue = queue
+        self._region = region
         self._request = None
 
-    def async_pwrite(self, buffer: torch.Tensor, filename: str, offset: int) -> int:
-        self._request = self._submit(self._worker, buffer.numpy(), filename, True, offset)
+    def _transfer(self, buffer, filename, offset, *, write):
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.storage_queue import StoragePriority
+
+        priority = StoragePriority.ACTIVATION_WRITE if write else StoragePriority.ACTIVATION_READ
+        if self._region is not None:
+            transfer = self._region.pwrite if write else self._region.pread
+            self._request = transfer(buffer, offset, priority=priority)
+        else:
+            self._request = self._queue.transfer(
+                memoryview(buffer.numpy()), filename, write=write, offset=offset, priority=priority
+            )
         return 0
 
+    def async_pwrite(self, buffer: torch.Tensor, filename: str, offset: int) -> int:
+        return self._transfer(buffer, filename, offset, write=True)
+
     def async_pread(self, buffer: torch.Tensor, filename: str, offset: int) -> int:
-        self._request = self._submit(self._worker, buffer.numpy(), filename, False, offset)
-        return 0
+        return self._transfer(buffer, filename, offset, write=False)
 
     def wait(self) -> int:
         request, self._request = self._request, None
-        self._wait(request)
+        request.result()
         return 1
 
 
 class _ActivationAIO:
     """Swap activations into aligned regions of a reusable file."""
 
-    def __init__(self, root: Path, *, backend: Literal["native", "deepspeed"]) -> None:
+    def __init__(self, root: Path, *, backend: Literal["native", "deepspeed", "rdma"]) -> None:
         self._backend = backend
-        self._label = "DeepSpeed" if backend == "deepspeed" else "native"
+        self._label = {"deepspeed": "DeepSpeed", "native": "native", "rdma": "RDMA"}[backend]
+        self._region = None
+        self._release_region = None
+        self._directory = None
+        self._filename = ""
+        if backend != "rdma":
+            root.mkdir(parents=True, exist_ok=True)
+            self._directory = TemporaryDirectory(
+                dir=root, prefix=f"mfsdp-rank{torch.distributed.get_rank()}-"
+            )
+            self._filename = str(Path(self._directory.name) / "activations.bin")
         if backend == "deepspeed":
             from deepspeed.ops.op_builder import AsyncIOBuilder
 
@@ -908,14 +921,23 @@ class _ActivationAIO:
             )
             self._reader = aio_handle(**options)
             self._writer = aio_handle(**options)
+        elif backend == "rdma":
+            from megatron.core.pipeline_parallel.rdma_ssd import rdma_ssd_client
+
+            self._region = rdma_ssd_client().allocate(0)
+            # An idle swap is cached under a weak model key. Eviction must return
+            # the extent even if a caller never reaches explicit train teardown.
+            self._release_region = finalize(self, self._region.close)
+            self._reader = _NativeActivationAIOHandle(region=self._region)
+            self._writer = _NativeActivationAIOHandle(region=self._region)
         else:
-            self._reader = _NativeActivationAIOHandle()
-            self._writer = _NativeActivationAIOHandle()
-        root.mkdir(parents=True, exist_ok=True)
-        self._directory = TemporaryDirectory(
-            dir=root, prefix=f"mfsdp-rank{torch.distributed.get_rank()}-"
-        )
-        self._filename = str(Path(self._directory.name) / "activations.bin")
+            from megatron.core.distributed.fsdp.src.megatron_fsdp.storage_queue import (
+                NativeStorageQueue,
+            )
+
+            queue = NativeStorageQueue.for_device(root.stat().st_dev)
+            self._reader = _NativeActivationAIOHandle(queue)
+            self._writer = _NativeActivationAIOHandle(queue)
         self._capacity = 0
         self._next_offset = 0
         self.pending_write: str | None = None
@@ -925,18 +947,21 @@ class _ActivationAIO:
         if size <= self._capacity:
             return
         with torch.cuda.nvtx.range(f"activation {self._label} AIO preallocate bytes={size}"):
-            fd = os.open(self._filename, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                os.posix_fallocate(fd, self._capacity, size - self._capacity)
-            finally:
-                os.close(fd)
+            if self._region is not None:
+                self._region.reserve(size)
+            else:
+                fd = os.open(self._filename, os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    os.posix_fallocate(fd, self._capacity, size - self._capacity)
+                finally:
+                    os.close(fd)
         self._capacity = size
 
     def wait_write(self) -> None:
         key = self.pending_write
         if key is not None:
             self.pending_write = None
-            label = f"activation native AIO wait write {key}"
+            label = f"activation {self._label} AIO wait write {key}"
             if self._backend == "deepspeed":
                 _, group_id, microbatch, index = key.removesuffix(".bin").split("-")
                 label = (
@@ -959,11 +984,6 @@ class _ActivationAIO:
         offset = self._next_offset
         end = offset + buffer.numel()
         if end > self._capacity:
-            if self._backend == "native":
-                raise RuntimeError(
-                    f"Native activation swap needs {end} bytes for {key}, "
-                    f"but only {self._capacity} bytes were reserved for the step."
-                )
             self.reserve(end)
         with torch.cuda.nvtx.range(
             f"activation {self._label} AIO submit write {key} bytes={buffer.numel()}"
@@ -997,7 +1017,10 @@ class _ActivationAIO:
             self.drain()
         finally:
             self._reader = self._writer = None
-            self._directory.cleanup()
+            if self._release_region is not None:
+                self._release_region()
+            if self._directory is not None:
+                self._directory.cleanup()
 
 
 class _LayerByLayerNVMeActivations:
@@ -1008,7 +1031,7 @@ class _LayerByLayerNVMeActivations:
         WeakKeyDictionary()
     )
 
-    def __init__(self, path: str | Path, *, backend: Literal["native", "deepspeed"] = "native"):
+    def __init__(self, path: str | Path, *, backend: Literal["native", "deepspeed", "rdma"] = "native"):
         from megatron.core.distributed.fsdp.src.megatron_fsdp.offload import NVMeOffload
 
         self._root = Path(path).absolute()
@@ -1021,7 +1044,7 @@ class _LayerByLayerNVMeActivations:
 
     @classmethod
     def for_step(
-        cls, path: str, *, backend: Literal["native", "deepspeed"], model: torch.nn.Module | None
+        cls, path: str, *, backend: Literal["native", "deepspeed", "rdma"], model: torch.nn.Module | None
     ) -> "_LayerByLayerNVMeActivations":
         root = Path(path).absolute()
         swap = cls._idle_swaps.pop(model, None) if model is not None else None
@@ -1050,7 +1073,13 @@ class _LayerByLayerNVMeActivations:
             self._slots[direction] = slot
         return slot[:size]
 
-    def offload(self, tag: tuple[int, int, int], tensor: torch.Tensor) -> _NVMeActivation:
+    def offload(
+        self,
+        tag: tuple[int, int, int],
+        tensor: torch.Tensor,
+        *,
+        source_device: torch.device | None = None,
+    ) -> _NVMeActivation:
         """Stage the boundary and start writing it to disk."""
         microbatch, group_id, index = tag
         key = f"activation-{group_id}-{microbatch}-{index}.bin"
@@ -1062,7 +1091,7 @@ class _LayerByLayerNVMeActivations:
         host.copy_(tensor, non_blocking=False)
         staging[size:].zero_()
         offset = self.swap.submit_write(key, staging)
-        return _NVMeActivation(key, tensor.device, tensor.shape, tensor.dtype, offset)
+        return _NVMeActivation(key, source_device or tensor.device, tensor.shape, tensor.dtype, offset)
 
     def prefetch(self, stage: dict[int, OffloadTensorGroup]) -> None:
         """Read ahead by one saved activation during layer backward."""
@@ -1079,7 +1108,7 @@ class _LayerByLayerNVMeActivations:
                     self._prefetched = (saved.key, buffer)
                 return
 
-    def reload(self, saved: _NVMeActivation) -> torch.Tensor:
+    def reload(self, saved: _NVMeActivation, *, copy_to_device=None) -> torch.Tensor:
         """Wait for disk read and H2D before returning to backward."""
         size = saved.shape.numel() * saved.dtype.itemsize
         self.swap.wait_read()
@@ -1095,7 +1124,14 @@ class _LayerByLayerNVMeActivations:
         host = staging[:size].view(saved.dtype).view(saved.shape)
         # The blocking copy runs on the requesting autograd stream. Backward
         # can use the result and the host slot can be reused once it returns.
-        return _copy_tensor_to_device(saved.device, host, non_blocking=False)
+        if copy_to_device is None:
+            return _copy_tensor_to_device(saved.device, host, non_blocking=False)
+        return copy_to_device(saved.device, host)
+
+    def finish_group(self) -> None:
+        """Drop read-ahead requests unneeded by this backward graph."""
+        self.swap.wait_read()
+        self._prefetched = None
 
     def close(self) -> None:
         try:
@@ -1128,6 +1164,17 @@ def release_layer_by_layer_activation_aio(model: torch.nn.Module) -> None:
         swap.close()
 
 
+class _HostActivation(NamedTuple):
+    device: torch.device
+    tensor: torch.Tensor
+    ready: Any
+
+
+class _DeviceActivation(NamedTuple):
+    tensor: torch.Tensor
+    ready: Any
+
+
 class LayerByLayerActivationOffload:
     """Manage saved checkpoint boundaries for one eager layer-major schedule."""
 
@@ -1135,8 +1182,10 @@ class LayerByLayerActivationOffload:
         self,
         *,
         nvme_path: str | None = None,
-        nvme_backend: Literal["native", "deepspeed"] = "native",
+        nvme_backend: Literal["native", "deepspeed", "rdma"] = "native",
         model: torch.nn.Module | None = None,
+        policy: Literal["lazy", "greedy"] = "lazy",
+        copy_scheduler: Any = None,
     ) -> None:
         self._nvme = (
             _LayerByLayerNVMeActivations.for_step(nvme_path, backend=nvme_backend, model=model)
@@ -1144,13 +1193,22 @@ class LayerByLayerActivationOffload:
             else None
         )
         self._model = model if self._nvme is not None else None
-        if self._nvme is None:
+        self._greedy = policy == "greedy"
+        self._copy_scheduler = copy_scheduler
+        if self._nvme is None or self._greedy or copy_scheduler is not None:
             manager = PipelineOffloadManager.get_instance()
             self.d2h_stream = manager.d2h_stream
             self.h2d_stream = manager.h2d_stream
         self._groups: dict[int, dict[int, OffloadTensorGroup]] = {}
+        self._primed: dict[tuple[int, int], tuple[torch.Tensor, _HostActivation]] = {}
         self._active_group: int | None = None
         self._pending: deque[int] = deque()
+        self._reuse_loaded = False
+        self._loaded: WeakValueDictionary[tuple[int, int, int], torch.Tensor] = (
+            WeakValueDictionary()
+        )
+        self._backward_sources: dict[tuple[int, int, int], _HostActivation | _NVMeActivation] = {}
+        self._reload_events: dict[tuple[int, int, int], Any] = {}
 
     def reserve_nvme(self, inputs: tuple[torch.Tensor, ...], *, num_groups: int) -> None:
         """Preallocate space for the layer-major checkpoint inputs on NVMe."""
@@ -1163,115 +1221,257 @@ class LayerByLayerActivationOffload:
             )
             nvme.swap.reserve(num_groups * bytes_per_group)
 
-    @contextmanager
-    def checkpoint(
-        self, group_id: int, name: str, *, microbatch: int
-    ) -> Iterator[None]:
-        """Offload a microbatch's saved checkpoint inputs after its forward."""
-        group = None
+    def _offload_to_host(self, tensor: torch.Tensor, name: str) -> _HostActivation:
+        with torch.cuda.nvtx.range(f"activation offloading {name}"):
+            producer = torch.cuda.current_stream()
+            if self._copy_scheduler is not None and tensor.is_contiguous():
+                host = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True)
+                if self._copy_scheduler.can_copy(host, tensor):
+                    ready = self._submit_copy(
+                        host, tensor, f"activation.offload.{name}", (producer.record_event(),)
+                    )
+                    return _HostActivation(tensor.device, host, ready)
+            self.d2h_stream.wait_stream(producer)
+            with torch.cuda.stream(self.d2h_stream):
+                host = _copy_tensor_to_cpu(tensor, pin_memory=True)
+                tensor.record_stream(self.d2h_stream)
+                ready = torch.cuda.Event()
+                ready.record(self.d2h_stream)
+        return _HostActivation(tensor.device, host, ready)
 
-        def pack(tensor: torch.Tensor) -> torch.Tensor | tuple[int, int, int]:
-            nonlocal group
+    def _submit_copy(self, destination, source, name, dependencies=()):
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.priority_copy import CopyPriority
+
+        return self._copy_scheduler.submit(
+            destination,
+            source,
+            priority=CopyPriority.ACTIVATION,
+            dependencies=dependencies,
+            label=name,
+        )
+
+    @staticmethod
+    def _wait_copy(ready, stream):
+        if isinstance(ready, torch.cuda.Event):
+            stream.wait_event(ready)
+        else:
+            ready.wait(stream)
+
+    def _reload_storage_to_device(self, device, host):
+        tensor = torch.empty(host.shape, dtype=host.dtype, device=device)
+        if not self._copy_scheduler.can_copy(tensor, host):
+            return _copy_tensor_to_device(device, host, non_blocking=False)
+        # Storage staging slots are reused by the read-ahead backend.
+        allocation = torch.cuda.current_stream().record_event()
+        ready = self._submit_copy(tensor, host, "activation.reload.storage", (allocation,))
+        ready.synchronize()
+        tensor.record_stream(torch.cuda.current_stream())
+        return tensor
+
+    def stash_gradient(
+        self, grad: torch.Tensor | None
+    ) -> torch.Tensor | _HostActivation | None:
+        """Queue a boundary gradient's D2H on the producer's autograd stream."""
+        if self._copy_scheduler is None or grad is None or not grad.is_cuda or not grad.numel():
+            return grad
+        return self._offload_to_host(grad.detach(), "dx")
+
+    def prefetch_gradients(
+        self, gradients: tuple[torch.Tensor | _HostActivation | None, ...]
+    ) -> tuple[torch.Tensor | _DeviceActivation | None, ...]:
+        """Start dy reloads before gathering the receiving layer's weights."""
+        return tuple(
+            self._schedule_host_reload(grad, "activation.reload.dy")
+            if isinstance(grad, _HostActivation)
+            else grad
+            for grad in gradients
+        )
+
+    def restore_gradients(
+        self, gradients: tuple[torch.Tensor | _DeviceActivation | None, ...]
+    ) -> tuple[torch.Tensor | None, ...]:
+        """Order the consuming autograd call after its boundary gradient reloads."""
+        restored = []
+        for grad in gradients:
+            if isinstance(grad, _DeviceActivation):
+                tensor, ready = grad
+                stream = torch.cuda.current_stream(tensor.device)
+                self._wait_copy(ready, stream)
+                tensor.record_stream(stream)
+                restored.append(tensor)
+            else:
+                restored.append(grad)
+        return tuple(restored)
+
+    def prime(self, group_id: int, name: str, *, microbatch: int, tensor: torch.Tensor) -> None:
+        """Start the outgoing boundary copy immediately on its producer stream."""
+        if self._greedy and tensor.is_cuda and tensor.numel():
+            self._primed[group_id, microbatch] = (
+                tensor.detach(), self._offload_to_host(tensor.detach(), name)
+            )
+
+    @contextmanager
+    def checkpoint(self, group_id: int, name: str, *, microbatch: int, pack_other=None):
+        """Save a microbatch's checkpoint tensors with the configured copy policy."""
+        group = None
+        primed = self._primed.pop((group_id, microbatch), None)
+
+        def pack(tensor: torch.Tensor):
+            nonlocal group, primed
+            if pack_other is not None and (other := pack_other(tensor)) is not None:
+                return other
             if not tensor.is_cuda or not tensor.numel():
                 return tensor.detach()
             if group is None:
                 group = OffloadTensorGroup(f"{name} microbatch={microbatch}")
             tag = (microbatch, group_id, len(group._tensors))
-            group.push_tensor(tag, tensor.detach())
+            if primed is not None and tensor.is_set_to(primed[0]):
+                saved = primed[1]
+                primed = None
+            elif self._greedy:
+                saved = self._offload_to_host(tensor.detach(), group._name)
+            else:
+                saved = tensor.detach()
+            group.push_tensor(tag, saved)
             return tag
 
-        with saved_tensors_hooks(pack, self._unpack):
-            yield
+        with saved_tensors_hooks(pack, self.restore):
+            yield pack
         if group is None:
             return
 
         stage = self._groups.setdefault(group_id, {})
         if microbatch in stage:
             raise RuntimeError(f"Activation checkpoints for group {group_id} overlap.")
-        if self._nvme is not None:
-            with torch.cuda.nvtx.range(f"activation offloading {group._name}"):
-                for tag, tensor in group._tensors.items():
-                    group.push_tensor(tag, self._nvme.offload(tag, tensor))
-            stage[microbatch] = group
-            return
-
-        self.d2h_stream.wait_stream(torch.cuda.current_stream())
-        with (
-            torch.cuda.nvtx.range(f"activation offloading {group._name}"),
-            torch.cuda.stream(self.d2h_stream),
-        ):
-            for tag, tensor in group._tensors.items():
-                host = _copy_tensor_to_cpu(tensor, pin_memory=True)
-                tensor.record_stream(self.d2h_stream)
-                group.push_tensor(tag, (tensor.device, host))
-            group.record_offload_event(self.d2h_stream)
+        for tag, saved in group._tensors.items():
+            if self._nvme is None:
+                if not isinstance(saved, _HostActivation):
+                    saved = self._offload_to_host(saved, group._name)
+            elif isinstance(saved, _HostActivation):
+                saved.ready.synchronize()
+                saved = self._nvme.offload(tag, saved.tensor, source_device=saved.device)
+            elif self._copy_scheduler is not None and saved.is_cuda:
+                saved = self._offload_to_host(saved, group._name)
+                saved.ready.synchronize()
+                saved = self._nvme.offload(tag, saved.tensor, source_device=saved.device)
+            else:
+                with torch.cuda.nvtx.range(f"activation offloading {group._name}"):
+                    saved = self._nvme.offload(tag, saved)
+            group.push_tensor(tag, saved)
         stage[microbatch] = group
 
     @contextmanager
-    def backward_group(self, group_id: int) -> Iterator[None]:
+    def backward_group(self, group_id: int, *, reuse_loaded: bool = False) -> Iterator[None]:
         """Allow reloads only for the current backward group."""
         if self._active_group is not None:
             raise RuntimeError("Activation backward groups cannot overlap.")
         stage = self._groups.get(group_id, {})
         self._active_group = group_id
+        self._reuse_loaded = reuse_loaded
+        if reuse_loaded:
+            self._backward_sources = {
+                tag: source for group in stage.values() for tag, source in group._tensors.items()
+            }
         try:
             if self._nvme is not None:
                 self._nvme.prefetch(stage)
             elif stage:
                 self._pending = deque(sorted(stage, reverse=True))
-                # The preceding layer's backward must complete before this
-                # layer starts staging inputs, even on a separate CUDA stream.
-                self.h2d_stream.wait_stream(torch.cuda.current_stream())
                 self._reload_through(self._pending[0])
             yield
-            if any(group._tensors for group in stage.values()):
+            # Selective recomputation can leave saved tensors unused (for
+            # example a gradient path that doesn't need its saved activation).
+            if not reuse_loaded and any(group._tensors for group in stage.values()):
                 raise RuntimeError(f"Activation backward group {group_id} has unconsumed tensors.")
+            if self._nvme is not None and reuse_loaded:
+                self._nvme.finish_group()
         finally:
             self._groups.pop(group_id, None)
             self._pending.clear()
+            self._loaded.clear()
+            self._backward_sources.clear()
+            self._reload_events.clear()
+            self._reuse_loaded = False
             self._active_group = None
+
+    def _schedule_host_reload(self, source: _HostActivation, label: str) -> _DeviceActivation:
+        device, host, d2h_ready = source
+        if self._copy_scheduler is not None:
+            tensor = torch.empty_like(host, device=device, pin_memory=False)
+            if self._copy_scheduler.can_copy(tensor, host):
+                allocation = torch.cuda.current_stream(device).record_event()
+                ready = self._submit_copy(tensor, host, label, (d2h_ready, allocation))
+                return _DeviceActivation(tensor, ready)
+        with torch.cuda.stream(self.h2d_stream):
+            self._wait_copy(d2h_ready, self.h2d_stream)
+            tensor = _copy_tensor_to_device(device, host, non_blocking=True)
+            ready = torch.cuda.Event()
+            ready.record(self.h2d_stream)
+        return _DeviceActivation(tensor, ready)
 
     def _reload_through(self, microbatch: int) -> None:
         assert self._active_group is not None
         stage = self._groups[self._active_group]
         while self._pending and self._pending[0] >= microbatch:
             group = stage[self._pending.popleft()]
-            with (
-                torch.cuda.nvtx.range(f"activation reloading {group._name}"),
-                torch.cuda.stream(self.h2d_stream),
-            ):
-                group.wait_offload_event(self.h2d_stream)
-                for tag, (device, host) in group._tensors.items():
-                    tensor = _copy_tensor_to_device(device, host, non_blocking=True)
-                    group.push_tensor(tag, tensor)
-                group.record_reload_event(self.h2d_stream)
+            with torch.cuda.nvtx.range(f"activation reloading {group._name}"):
+                for tag, source in group._tensors.items():
+                    group.push_tensor(
+                        tag, self._schedule_host_reload(source, f"activation.reload.{group._name}")
+                    )
 
-    def _unpack(self, saved: torch.Tensor | tuple[int, int, int]) -> torch.Tensor:
+    def restore(self, saved):
+        """Reload one saved boundary on the requesting compute stream."""
         if isinstance(saved, torch.Tensor):
             return saved
+        if callable(saved):
+            return saved()
         mb, group_id, _ = saved
         if group_id != self._active_group:
             raise RuntimeError(
                 f"Attempted to reload activation group {group_id} outside its backward."
             )
+        if (tensor := self._loaded.get(saved)) is not None:
+            stream = torch.cuda.current_stream()
+            if (ready := self._reload_events.get(saved)) is not None:
+                self._wait_copy(ready, stream)
+            tensor.record_stream(stream)
+            return tensor
         group = self._groups[group_id][mb]
         if self._nvme is not None:
             with torch.cuda.nvtx.range(f"activation reloading {group._name}"):
-                tensor = self._nvme.reload(group.pop_tensor(saved))
+                entry = (
+                    group.pop_tensor(saved)
+                    if saved in group._tensors
+                    else self._backward_sources[saved]
+                )
+                if self._copy_scheduler is None:
+                    tensor = self._nvme.reload(entry)
+                else:
+                    tensor = self._nvme.reload(entry, copy_to_device=self._reload_storage_to_device)
             self._nvme.prefetch(self._groups[group_id])
-            return tensor
-
-        # Stage the preceding microbatch while this one runs. An out-of-order
-        # request also stages the intervening microbatches in descending order.
-        self._reload_through(mb - 1)
-        compute_stream = torch.cuda.current_stream()
-        group.wait_reload_event(compute_stream)
-        tensor = group.pop_tensor(saved)
-        tensor.record_stream(compute_stream)
+        else:
+            # Stage the preceding microbatch while this one runs.
+            self._reload_through(mb - 1)
+            compute_stream = torch.cuda.current_stream()
+            if saved in group._tensors:
+                tensor, ready = group.pop_tensor(saved)
+            else:
+                tensor, ready = self._schedule_host_reload(
+                    self._backward_sources[saved], f"activation.reload.{group._name}"
+                )
+            self._wait_copy(ready, compute_stream)
+            tensor.record_stream(compute_stream)
+            if self._reuse_loaded:
+                self._reload_events[saved] = ready
+        if self._reuse_loaded:
+            self._loaded[saved] = tensor
         return tensor
 
     def close(self) -> None:
-        """Drain activation I/O and return the swap for the next training step."""
+        """Drain storage I/O and release any outstanding boundary references."""
+        self._primed.clear()
+        self._groups.clear()
         nvme, self._nvme = self._nvme, None
         model, self._model = self._model, None
         if nvme is not None:

@@ -88,12 +88,16 @@ class _GPTLayerByLayerSchedulePlan:
         )
         return hidden_states
 
-    def forward_layer(self, index: int, hidden_states: Tensor) -> Tensor:
+    def forward_layer(
+        self, index: int, hidden_states: Tensor, *, checkpoint_part=None
+    ) -> Tensor:
+        layer_kwargs = {} if checkpoint_part is None else {"layer_by_layer_checkpoint": checkpoint_part}
         hidden_states, _ = self.layer_module(index)(
             hidden_states=hidden_states,
             attention_mask=self.attention_mask,
             rotary_pos_emb=self.rotary_pos_emb,
             packed_seq_params=self.packed_seq_params,
+            **layer_kwargs,
         )
         return hidden_states
 

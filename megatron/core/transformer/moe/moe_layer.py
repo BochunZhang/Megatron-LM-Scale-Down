@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
@@ -19,7 +20,7 @@ from megatron.core.transformer.moe.moe_utils import (
     get_default_pg_collection,
     maybe_skip_or_early_return_by_cudagraph,
 )
-from megatron.core.transformer.moe.router import TopKRouter
+from megatron.core.transformer.moe.router import TopKRouter, router_checkpoint_contexts
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 from megatron.core.transformer.moe.token_dispatcher import (
     MoEAllGatherTokenDispatcher,
@@ -692,7 +693,33 @@ class MoELayer(BaseMoELayer):
             return output, mlp_bias
 
         if self.moe_layer_recompute and self.training:
-            if self.config.fp8 or self.config.fp4:
+            if self.config.layer_by_layer_schedule and not (self.config.fp8 or self.config.fp4):
+                from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
+
+                tracker = tensor_parallel.get_cuda_rng_tracker()
+                forward_states = tracker.get_states()
+                router_forward, router_replay = router_checkpoint_contexts()
+
+                @contextmanager
+                def replay():
+                    current_states = tracker.get_states()
+                    tracker.set_states(forward_states.copy())
+                    try:
+                        with router_replay:
+                            yield
+                    finally:
+                        tracker.set_states(current_states)
+
+                with set_checkpoint_early_stop(False):
+                    outputs = checkpoint(
+                        custom_forward,
+                        hidden_states,
+                        intermediate_tensors,
+                        padding_mask,
+                        use_reentrant=False,
+                        context_fn=lambda: (router_forward, replay()),
+                    )
+            elif self.config.fp8 or self.config.fp4:
                 outputs = te_checkpoint(
                     custom_forward,
                     False,

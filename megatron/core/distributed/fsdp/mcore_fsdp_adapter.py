@@ -52,6 +52,7 @@ try:
         MegatronFSDP,
         MixedPrecisionPolicy,
     )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.priority_copy import PriorityCopyScheduler
 
     HAVE_MEGATRON_FSDP = True
 except ImportError as import_megatron_fsdp_error:
@@ -127,6 +128,12 @@ class FullyShardedDataParallel(_BaseDataParallel):
         self.num_moe_experts = getattr(config, "num_moe_experts", None)
 
         self.ddp_config = ddp_config
+        if ddp_config.fsdp_layer_by_layer_copy_chunk_bytes < 0:
+            raise ValueError("FSDP copy chunk size cannot be negative.")
+        if ddp_config.fsdp_layer_by_layer_weight_cast == "online" and (
+            not config.layer_by_layer_schedule or not config.bf16 or config.params_dtype != torch.bfloat16
+        ):
+            raise ValueError("Online FSDP weight casting requires BF16 layer-by-layer training.")
         if ddp_config.fsdp_layer_by_layer_cpu_optimizer and not config.layer_by_layer_schedule:
             raise ValueError("FSDP layer-by-layer CPU optimizer requires the layer-by-layer schedule.")
         if ddp_config.fsdp_layer_by_layer_overlap_cpu_optimizer and (
@@ -297,6 +304,12 @@ class FullyShardedDataParallel(_BaseDataParallel):
             ),
         )
         self.param_and_grad_buffer = self.module.param_and_grad_buffer
+        if config.layer_by_layer_schedule and ddp_config.fsdp_layer_by_layer_copy_chunk_bytes:
+            if config.cuda_graph_impl != "none" or ddp_config.megatron_fsdp_cuda_graph_mode:
+                raise ValueError("Layer-by-layer priority copies require eager CUDA execution.")
+            self.param_and_grad_buffer.copy_scheduler = PriorityCopyScheduler(
+                self.device, ddp_config.fsdp_layer_by_layer_copy_chunk_bytes
+            )
         self.no_sync = self.module.no_sync
         self.start_param_sync = self.module.start_param_sync
         self.start_grad_sync = self.module.start_grad_sync

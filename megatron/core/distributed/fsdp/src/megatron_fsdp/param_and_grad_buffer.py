@@ -48,6 +48,8 @@ from .mixed_precision import (
     is_te_min_version,
 )
 from .offload import CPUGradientAccumulator, NVMeOffload
+from .priority_copy import CopyPriority, CopyTask, PriorityCopyScheduler
+from .storage_queue import StoragePriority
 from .uneven_dtensor import update_uneven_dtensor_chunk_metadata, validate_uneven_dtensor
 from .utils import (
     _MODEL_PARALLEL_RNG_TRACKER_NAME,
@@ -1392,12 +1394,13 @@ class DataParallelBuffer:
         # memory (cpu_data), and self.data is None outside of the optimizer step.
         # All GPU accesses during forward / backward go through temporary buckets.
         self.cpu_offload = cpu_offload
+        self.online_cast = False
         self.nvme = None
         self.nvme_key = None
         self.nvme_prefetch = None
         self.cpu_data: Optional[torch.Tensor] = None
         # Completion event of the latest D2H copy that wrote cpu_data.
-        self.cpu_ready_event: Optional[torch.cuda.Event] = None
+        self.cpu_ready_event: torch.cuda.Event | CopyTask | None = None
         # The CPU copy has a value for this iteration (possibly pending cpu_ready_event).
         # For gradients, an invalid copy represents a logical zero.
         self.cpu_data_valid = False
@@ -1434,6 +1437,8 @@ class DataParallelBuffer:
         """Get writable host storage for this shard."""
         if self.cpu_data is not None:
             return self.cpu_data
+        if self.nvme is not None:
+            return self.nvme.allocate_pinned(self.data_size, self.dtype)
         return torch.empty(self.data_size, dtype=self.dtype, device="cpu", pin_memory=True)
 
     def prefetch_cpu_data(self) -> None:
@@ -1441,22 +1446,28 @@ class DataParallelBuffer:
         if self.nvme is not None and self.nvme_prefetch is None:
             self.nvme_prefetch = self.nvme.prefetch(self.nvme_key, self.new_cpu_data())
 
-    def read_cpu_data(self) -> torch.Tensor:
+    def read_cpu_data(self, *, priority=None) -> torch.Tensor:
         """Return the host shard, reading it from NVMe if enabled."""
         if self.nvme_prefetch is not None:
             pending, self.nvme_prefetch = self.nvme_prefetch, None
             return pending.result()
         if self.nvme is not None:
-            return self.nvme.read(self.nvme_key, self.new_cpu_data())
+            data = self.new_cpu_data()
+            if priority is not None:
+                return self.nvme.read(self.nvme_key, data, priority=priority)
+            return self.nvme.read(self.nvme_key, data)
         return self.cpu_data
 
-    def store_cpu_data(self, data: torch.Tensor) -> None:
+    def store_cpu_data(self, data: torch.Tensor, *, priority=None) -> None:
         """Commit a host shard to its backing store."""
         if self.nvme is not None:
             if self.nvme_prefetch is not None:
                 self.nvme_prefetch.result()
                 self.nvme_prefetch = None
-            self.nvme.write(self.nvme_key, data)
+            if priority is None:
+                self.nvme.write(self.nvme_key, data)
+            else:
+                self.nvme.write(self.nvme_key, data, priority=priority)
         else:
             assert data is self.cpu_data
         self.cpu_data_valid = True
@@ -1489,7 +1500,7 @@ class DataParallelBuffer:
             src = src[slice(*cpu_range)]
         with torch.cuda.stream(stream):
             if self.cpu_ready_event is not None:
-                stream.wait_event(self.cpu_ready_event)
+                self.cpu_ready_event.wait(stream)
             dst.copy_(src, non_blocking=True)
             event = stream.record_event()
         dst.record_stream(stream)
@@ -2309,7 +2320,12 @@ class ParamAndGradBuffer:
         )
         self.cpu_offload_h2d_stream = cpu_offload_h2d_stream
         self.cpu_offload_d2h_stream = cpu_offload_d2h_stream
-        self.nvme = NVMeOffload(ddp_config.fsdp_nvme_path) if ddp_config.fsdp_nvme_path else None
+        self.copy_scheduler: PriorityCopyScheduler | None = None
+        self.nvme = (
+            NVMeOffload(ddp_config.fsdp_nvme_path, backend=ddp_config.fsdp_nvme_backend)
+            if ddp_config.fsdp_nvme_path
+            else None
+        )
         self.cpu_grad_accumulator = None
         self.submit_cpu_optimizer_bucket = None
         self.ubr_groups = None
@@ -2809,7 +2825,12 @@ class ParamAndGradBuffer:
         # Set ParameterGroup.grad_dtype.
         for group in self.parameter_groups:
             group.grad_dtype = self._resolve_group_grad_dtype(group, meta_device_init_fp8_params)
-        cpu_offload = self.ddp_config.fsdp_cpu_offload_weight or self.ddp_config.fsdp_cpu_offload_grad
+        online_weight_cast = self.ddp_config.fsdp_layer_by_layer_weight_cast == "online"
+        cpu_offload = (
+            self.ddp_config.fsdp_cpu_offload_weight
+            or self.ddp_config.fsdp_cpu_offload_grad
+            or online_weight_cast
+        )
         layer_by_layer_cpu_optimizer = self.ddp_config.fsdp_layer_by_layer_cpu_optimizer
         pool_kwargs = {"memory_buffer": GlobalMemoryBuffer()} if cpu_offload else {}
         if self.ddp_config.fsdp_double_buffer and len(self.bucketing_policy.fsdp_unit_modules) > 0:
@@ -2944,6 +2965,11 @@ class ParamAndGradBuffer:
             # offloaded when the main weight buffer holds the optimizer copy of the weights.
             # In the layer-by-layer schedule, decoder layer 0 is the first FSDP unit.
             gpu_update = layer_by_layer_cpu_optimizer and group.fsdp_unit_id == 0
+            online_cast = (
+                online_weight_cast
+                and param_dtype == torch.bfloat16
+                and should_create_grad_buffer_or_main_weight_buffer
+            )
             offload_model_weight = (
                 self.ddp_config.fsdp_cpu_offload_weight
                 and (not gpu_update or self.ddp_config.fsdp_nvme_weights_only)
@@ -2981,9 +3007,10 @@ class ParamAndGradBuffer:
                     bucket_id=group_id,
                     chunk_size_factor=group.chunk_size_factor,
                     mem_alloc_context=self.mem_alloc_context,
-                    cpu_offload=offload_model_weight,
+                    cpu_offload=offload_model_weight or online_cast,
                     **main_buf_extra_kwargs,
                 )
+                group.model_weight_buffer.online_cast = online_cast
                 if should_create_transpose_weight_buffer:
                     group.transpose_weight_buffer = DataParallelBuffer(
                         self.ddp_config,
@@ -3270,6 +3297,17 @@ class ParamAndGradBuffer:
             if mbuf:
                 # Manually instantiate an empty tensor into the main weight buffer.
                 mbuf.init_data(torch.empty(mbuf.data_size, dtype=mbuf.dtype, device=self.device))
+                if wbuf is not None and wbuf.online_cast:
+                    if (
+                        wbuf.data_size != mbuf.data_size
+                        or wbuf.shard_bucket_index != mbuf.shard_bucket_index
+                        or wbuf.item_index_map != mbuf.item_index_map
+                    ):
+                        raise ValueError(
+                            "Online casting requires identical master and compute shard layouts."
+                        )
+                    # The flat cast includes bucket alignment padding.
+                    mbuf.data.zero_()
             for item_id, p in enumerate(group.params):
                 # Model Weight (Low-Precision) Buffer Initialization
                 if wbuf:
@@ -3405,7 +3443,7 @@ class ParamAndGradBuffer:
                         )
                         mbuf.set_item(item_id, p_local)
 
-            if wbuf and wbuf.cpu_offload:
+            if wbuf and wbuf.cpu_offload and not wbuf.online_cast:
                 # Initialize pinned CPU data before releasing the GPU slot. Keep
                 # the original model precision when initializing this copy.
                 local_shard = wbuf.get_shard_from_bucket(bucket)
@@ -3562,11 +3600,15 @@ class ParamAndGradBuffer:
                 ("master", group.main_weight_buffer),
                 ("gradient", group.main_grad_buffer),
             ):
-                if buf is None or not buf.cpu_offload:
+                if buf is None or not buf.cpu_offload or buf.online_cast:
                     continue
-                if self.nvme is not None and (
-                    kind == "weight" or not self.ddp_config.fsdp_nvme_weights_only
-                ):
+                if self.ddp_config.fsdp_nvme_optimizer_only:
+                    use_swap = kind == "master"
+                elif self.ddp_config.fsdp_nvme_weights_only:
+                    use_swap = kind == "weight"
+                else:
+                    use_swap = kind != "gradient" or not self.ddp_config.fsdp_layer_by_layer_cpu_optimizer
+                if self.nvme is not None and use_swap:
                     buf.nvme = self.nvme
                     buf.nvme_key = f"{kind}-{buf.bucket_id}"
                 else:
@@ -3588,17 +3630,20 @@ class ParamAndGradBuffer:
     def _store_optimizer_weights(self, buffers):
         if not buffers:
             return
-        if self.nvme is not None and not self.ddp_config.fsdp_nvme_weights_only:
-            for buf in buffers:
+        pinned = []
+        for buf in buffers:
+            if buf.nvme is not None:
                 cpu_data = buf.new_cpu_data()
                 cpu_data.copy_(buf.data)
                 buf.store_cpu_data(cpu_data)
                 _free_storage(buf.data)
-            return
-        for buf in buffers:
+            else:
+                pinned.append(buf)
+        for buf in pinned:
             buf.cpu_data.copy_(buf.data, non_blocking=True)
-        torch.cuda.current_stream(self.device).synchronize()
-        for buf in buffers:
+        if pinned:
+            torch.cuda.current_stream(self.device).synchronize()
+        for buf in pinned:
             buf.cpu_data_valid = True
             _free_storage(buf.data)
 
@@ -3741,6 +3786,8 @@ class ParamAndGradBuffer:
                     if wbuf is not None and wbuf.cpu_offload:
                         wbuf.cpu_ready_event = None
 
+        self.synchronize_priority_gradients()
+
         # Zero the Megatron-FSDP sharded gradient buffer. If param.grad or param.decoupled_grad
         # is a view of this buffer, they will be zero'd as well.
         for group in self.parameter_groups:
@@ -3755,6 +3802,16 @@ class ParamAndGradBuffer:
                 gbuf.data.zero_()
             if group.hfsdp_helper_gbuf:
                 group.hfsdp_helper_gbuf.data.zero_()
+
+    def synchronize_priority_gradients(self) -> None:
+        """Finish the prioritized DMA tasks that wrote CPU gradient shards."""
+        if self.copy_scheduler is None:
+            return
+        for group in self.parameter_groups:
+            gbuf = group.main_grad_buffer
+            if gbuf is not None and isinstance(gbuf.cpu_ready_event, CopyTask):
+                gbuf.cpu_ready_event.synchronize()
+                gbuf.cpu_ready_event = None
 
     def reload_offloaded_main_grads(self):
         """
@@ -4000,10 +4057,15 @@ class ParamAndGradBuffer:
                 setattr(param, "grad", grad)
 
     @torch.no_grad()
-    def commit_cpu_optimizer_bucket(self, group: ParameterGroup, master: torch.Tensor) -> None:
+    def commit_cpu_optimizer_bucket(
+        self, group: ParameterGroup, master: torch.Tensor, *, store_master: bool = True
+    ) -> None:
         """Commit CPU Adam's master and compute weight shards after updating a bucket."""
         mbuf, wbuf = group.main_weight_buffer, group.model_weight_buffer
-        mbuf.store_cpu_data(master)
+        if store_master:
+            mbuf.store_cpu_data(master)
+        if wbuf.online_cast:
+            return
         weights = wbuf.new_cpu_data() if wbuf.cpu_offload else wbuf.data
         with nvtx_range(lambda: f"fsdp.cpu_optimizer.publish bucket={mbuf.bucket_id}"):
             if wbuf.cpu_offload:
@@ -4043,7 +4105,7 @@ class ParamAndGradBuffer:
         if self.ddp_config.fsdp_cpu_offload_weight:
             for group in self.parameter_groups:
                 wbuf = group.model_weight_buffer
-                if wbuf is not None and wbuf.cpu_offload:
+                if wbuf is not None and wbuf.cpu_offload and not wbuf.online_cast:
                     offload_sizes[wbuf.dtype] = max(
                         offload_sizes.get(wbuf.dtype, 0), wbuf.data_size
                     )
@@ -4094,7 +4156,7 @@ class ParamAndGradBuffer:
             mbuf = pg.main_weight_buffer
             wbuf = pg.model_weight_buffer
             tbuf = pg.transpose_weight_buffer
-            if mbuf is None:
+            if mbuf is None or (wbuf is not None and wbuf.online_cast):
                 continue
 
             if wbuf is not None and wbuf.cpu_offload:
@@ -4484,6 +4546,7 @@ class GradReducePipeline:
         self.buffer = param_and_grad_buffer
         # Track the status of ongoing gradient reduce-scatter operations before optimizer step.
         self.grad_reduce_queue = []
+        self._priority_grad_tasks: dict[int | None, list[CopyTask]] = {}
         self.bucket_status = {
             # All buckets are initially deallocated / empty after initialization
             # of ParamAndGradBuffer.
@@ -4538,6 +4601,9 @@ class GradReducePipeline:
     def reset(self):
         """Handle the processing tasks and reset the pipeline."""
         self.wait_for_previous_grad_reduce(0)
+        if self._priority_grad_tasks:
+            self.buffer.synchronize_priority_gradients()
+            self._priority_grad_tasks.clear()
         for bucket_id, grad_ready_params in enumerate(self.bucket_grad_ready_params):
             param_list = self.buffer.parameter_groups[bucket_id].params
             n_params = len(param_list)
@@ -4672,7 +4738,7 @@ class GradReducePipeline:
         current_stream = torch.cuda.current_stream()
         if self.offload_grad_bucket_free_event is not None:
             # A recycled grad bucket may still be read by the D2H copy of its previous owner.
-            current_stream.wait_event(self.offload_grad_bucket_free_event)
+            self.offload_grad_bucket_free_event.wait(current_stream)
         if gbuf.cpu_data_valid:
             assert not gbuf.cpu_data_reduced, (
                 "Cannot accumulate gradients into a reduced CPU-offloaded gradient. "
@@ -4799,6 +4865,20 @@ class GradReducePipeline:
         ddp_config = self.buffer.ddp_config
         mp_policy = self.buffer.mp_policy
         layer_by_layer_cpu_optimizer = ddp_config.fsdp_layer_by_layer_cpu_optimizer
+        scheduler = self.buffer.copy_scheduler
+        unit_id = self.buffer.parameter_groups[bucket_group[0]].fsdp_unit_id
+        if (
+            layer_by_layer_cpu_optimizer
+            and scheduler is not None
+            and any(self.get_fsdp_buffer(bucket_id).cpu_offload for bucket_id in bucket_group)
+            and unit_id not in self._priority_grad_tasks
+            and len(self._priority_grad_tasks) >= 2
+        ):
+            # Bound private FP32 cast storage to two pending units. Boundary dx
+            # copies were already published by autograd and pass bulk D2H work.
+            oldest = next(iter(self._priority_grad_tasks))
+            for task in self._priority_grad_tasks.pop(oldest):
+                task.synchronize()
         if ddp_config.fsdp_double_buffer:
             self._enforce_double_buffer_limit(bucket_group)
 
@@ -4940,7 +5020,17 @@ class GradReducePipeline:
                     # One grouped backward produces the complete gradient of a stage.
                     # Promote the reduced shard on GPU before copying it to its main buffer.
                     assert not gbuf.cpu_data_valid, "Gradient shard already offloaded this step."
-                    grad_d2h_tasks.append((gbuf, reduced_grad.to(dtype=gbuf.dtype), None))
+                    # Keep a private FP32 staging allocation when the DMA
+                    # scheduler can retire communication buffers before the D2H.
+                    grad_d2h_tasks.append(
+                        (
+                            gbuf,
+                            reduced_grad.to(
+                                dtype=gbuf.dtype, copy=self.buffer.copy_scheduler is not None
+                            ),
+                            None,
+                        )
+                    )
                 elif self.buffer.cpu_grad_accumulator is not None:
                     grad_d2h_tasks.append((gbuf, reduced_grad, None))
                 elif gbuf.is_data_distributed:
@@ -4965,25 +5055,59 @@ class GradReducePipeline:
 
         # Offload the accumulated / reduced gradients to CPU after the reduction.
         unsharded_offload_event = None
+        bucket_copy_events = {}
         if grad_d2h_tasks:
+            last_legacy_offload = None
             d2h_stream = self.buffer.cpu_offload_d2h_stream
             d2h_stream.wait_event(reduce_scatter_view_out_event)
             for gbuf, grad, cpu_range in grad_d2h_tasks:
-                if layer_by_layer_cpu_optimizer:
-                    with nvtx_range(lambda: f"fsdp.cpu_grad.d2h bucket={gbuf.bucket_id}"):
-                        offload_event = gbuf.offload_to_cpu(grad, d2h_stream)
-                    if self.buffer.submit_cpu_optimizer_bucket is not None:
-                        self.buffer.submit_cpu_optimizer_bucket(gbuf.bucket_id, offload_event)
-                elif self.buffer.cpu_grad_accumulator is not None:
-                    offload_event = self.buffer.cpu_grad_accumulator.submit(grad, gbuf, d2h_stream)
+                if (
+                    layer_by_layer_cpu_optimizer
+                    and scheduler is not None
+                    and gbuf.nvme is None
+                    and gbuf.cpu_data is not None
+                    and scheduler.can_copy(gbuf.cpu_data, grad)
+                ):
+                    offload_event = scheduler.submit(
+                        gbuf.cpu_data,
+                        grad,
+                        priority=CopyPriority.BULK,
+                        dependencies=(reduce_scatter_view_out_event,),
+                        label=f"fsdp.cpu_grad.d2h bucket={gbuf.bucket_id}",
+                    )
+                    self._priority_grad_tasks.setdefault(unit_id, []).append(offload_event)
+                    gbuf.cpu_ready_event = offload_event
+                    gbuf.cpu_data_valid = True
                 else:
-                    offload_event = gbuf.offload_to_cpu(grad, d2h_stream, cpu_range)
+                    if layer_by_layer_cpu_optimizer:
+                        with nvtx_range(lambda: f"fsdp.cpu_grad.d2h bucket={gbuf.bucket_id}"):
+                            offload_event = gbuf.offload_to_cpu(grad, d2h_stream)
+                    elif self.buffer.cpu_grad_accumulator is not None:
+                        offload_event = self.buffer.cpu_grad_accumulator.submit(
+                            grad,
+                            gbuf,
+                            d2h_stream,
+                            scheduler=scheduler,
+                            producer=reduce_scatter_view_out_event,
+                        )
+                    else:
+                        offload_event = gbuf.offload_to_cpu(grad, d2h_stream, cpu_range)
+                    if isinstance(offload_event, CopyTask):
+                        # Accumulation reads the communication buffer directly.
+                        # Its own DMA may run on a different stream from a fallback copy.
+                        bucket_copy_events[gbuf.bucket_id] = offload_event
+                    else:
+                        last_legacy_offload = offload_event
+                if layer_by_layer_cpu_optimizer and self.buffer.submit_cpu_optimizer_bucket is not None:
+                    self.buffer.submit_cpu_optimizer_bucket(gbuf.bucket_id, offload_event)
                 gbuf.cpu_data_reduced = True
                 if not gbuf.is_data_distributed:
                     unsharded_offload_event = offload_event
-            # Retire the bucket after D2H so the queue regulates outstanding
-            # copies and the communication bucket or staging storage is safe to reuse.
-            reduce_scatter_view_out_event = offload_event
+            # Legacy copies may read a reusable reduce-scatter bucket.
+            # The priority tasks own the separate FP32 cast shards through DMA
+            # completion, so their BF16 communication slots can retire now.
+            if last_legacy_offload is not None:
+                reduce_scatter_view_out_event = last_legacy_offload
 
         # DP-Outer Gradient Reduction
         if outer_fsdp_group_grad_reduce:
@@ -5087,17 +5211,23 @@ class GradReducePipeline:
         if async_op:
             for bucket_id, free_up_grad_bucket in free_up_grad_bucket_func.items():
                 self.grad_reduce_queue.append(
-                    (reduce_scatter_view_out_event, free_up_grad_bucket, bucket_id)
+                    (
+                        bucket_copy_events.get(bucket_id, reduce_scatter_view_out_event),
+                        free_up_grad_bucket,
+                        bucket_id,
+                    )
                 )
             return True
 
         reduce_scatter_view_out_event.wait()
-        for free_up_grad_bucket in free_up_grad_bucket_func.values():
+        for bucket_id, free_up_grad_bucket in free_up_grad_bucket_func.items():
+            if bucket_id in bucket_copy_events:
+                bucket_copy_events[bucket_id].wait()
             free_up_grad_bucket()
         return True
 
     def _get_free_up_grad_bucket_closure(
-        self, bucket_id: int, offload_event: Optional[torch.cuda.Event] = None
+        self, bucket_id: int, offload_event: torch.cuda.Event | CopyTask | None = None
     ) -> Callable:
         """Get the closure that releases the temporary grad bucket of the given bucket ID
         after its gradient reduction or CPU offload has completed.
@@ -5167,6 +5297,7 @@ class AllGatherPipeline:
         self._nvtx_labels: Dict[tuple, str] = {}
         # Track the status of all-gather operations for each bucket.
         self.param_gather_event_map = {}
+        self._prefetched_weight_reloads: dict[tuple[int, bool], tuple[torch.Tensor, CopyTask]] = {}
         self._prefetch_graph_order = None
         self._prefetch_graphs = {}
         # All buckets are initially deallocated / empty after initialization of ParamAndGradBuffer.
@@ -5232,6 +5363,11 @@ class AllGatherPipeline:
         releases all bucket storage and is intended only for debugging when the
         model will not be reused.
         """
+        # A phase can end before the next prefetched layer is consumed. Drain
+        # those read-only DMA tasks before the optimizer can update their sources.
+        for _, copy_task in self._prefetched_weight_reloads.values():
+            copy_task.synchronize()
+        self._prefetched_weight_reloads.clear()
         if len(self.param_gather_event_map) > 0:
             warnings.warn(
                 (
@@ -5518,6 +5654,22 @@ class AllGatherPipeline:
         if len(ag_buckets) == 0:
             return
 
+        if self.buffer.copy_scheduler is not None:
+            # A cold request must enter both the storage and DMA queues
+            # before speculative work for the successor.
+            for bucket_id in ag_buckets:
+                if bucket_id in requested_buckets:
+                    self._prefetch_weight_reload(bucket_id, bwd, demand=True)
+            # Publish successor reloads before awaiting the current layer.
+            # Defer their all-gather until the layer is requested.
+            reload_buckets = {
+                bucket_id
+                for bucket_id in ag_buckets
+                if bucket_id not in requested_buckets
+                and self._prefetch_weight_reload(bucket_id, bwd)
+            }
+            ag_buckets = [bucket_id for bucket_id in ag_buckets if bucket_id not in reload_buckets]
+
         nvme_read_ahead_buckets = []
         if nvme_weights_only:
             # Prefetch successors into host memory. Their H2D and all-gather run on demand
@@ -5538,7 +5690,8 @@ class AllGatherPipeline:
             # Start disk reads for the selected FSDP units before entering NCCL.
             for buckets in bucket_group_to_buckets.values():
                 for bucket_id in buckets:
-                    self.get_fsdp_buffer(bucket_id, bwd).prefetch_cpu_data()
+                    if self.get_bucket_key(bucket_id, bwd) not in self._prefetched_weight_reloads:
+                        self._weight_reload_source(bucket_id, bwd).prefetch_cpu_data()
 
         # Coalesce all-gather operations for all buckets in the same data-parallel-group
         for _, buckets in bucket_group_to_buckets.items():
@@ -5754,6 +5907,95 @@ class AllGatherPipeline:
         else:
             return param_group.model_weight_buffer
 
+    def _weight_reload_source(self, bucket_id: int, bwd: bool) -> DataParallelBuffer:
+        wbuf = self.get_fsdp_buffer(bucket_id, bwd)
+        if wbuf.online_cast:
+            return self.buffer.parameter_groups[bucket_id].main_weight_buffer
+        return wbuf
+
+    @torch.no_grad()
+    def _prefetch_weight_reload(self, bucket_id: int, bwd: bool, *, demand: bool = False) -> bool:
+        source = self._weight_reload_source(bucket_id, bwd)
+        if not source.cpu_offload:
+            return False
+        key = self.get_bucket_key(bucket_id, bwd)
+        if key in self._prefetched_weight_reloads:
+            return True
+
+        assert source.cpu_data_valid, "Cannot prefetch an invalid CPU weight shard."
+        scheduler = self.buffer.copy_scheduler
+        staging = torch.empty(source.data_size, dtype=source.dtype, device=source.device)
+        host = source.new_cpu_data()
+        if not scheduler.can_copy(staging, host):
+            return False
+        dependencies = [torch.cuda.current_stream(source.device).record_event()]
+        if source.cpu_ready_event is not None:
+            dependencies.append(source.cpu_ready_event)
+        if source.nvme is not None:
+            io_priority = StoragePriority.WEIGHT_DEMAND if demand else StoragePriority.WEIGHT
+            dependencies.append(source.nvme.prefetch(source.nvme_key, host, priority=io_priority))
+        copy_priority = CopyPriority.WEIGHT_DEMAND if demand else CopyPriority.WEIGHT
+        op = "h2d" if demand else "prefetch_h2d"
+        copy_task = scheduler.submit(
+            staging,
+            host,
+            priority=copy_priority,
+            dependencies=tuple(dependencies),
+            label=f"fsdp.weight.{op} bucket={bucket_id}",
+        )
+        self._prefetched_weight_reloads[key] = (staging, copy_task)
+        return True
+
+    def _materialize_local_weights(
+        self, bucket_id: int, bwd: bool, target: torch.Tensor
+    ) -> None:
+        source = self._weight_reload_source(bucket_id, bwd)
+        compute = torch.cuda.current_stream(target.device)
+        prefetched = self._prefetched_weight_reloads.pop(self.get_bucket_key(bucket_id, bwd), None)
+        if prefetched is not None:
+            staging, copy_task = prefetched
+            copy_task.wait(compute)
+        elif source.cpu_offload:
+            needs_cast = target.dtype != source.dtype
+            staging = torch.empty_like(target, dtype=source.dtype) if needs_cast else target
+            scheduler = self.buffer.copy_scheduler
+            if scheduler is None:
+                h2d = self.buffer.cpu_offload_h2d_stream
+                h2d.wait_stream(compute)
+                source.reload_from_cpu(staging, h2d).wait(compute)
+            else:
+                host = source.read_cpu_data()
+                dependencies = [compute.record_event()]
+                if source.cpu_ready_event is not None:
+                    dependencies.append(source.cpu_ready_event)
+                if scheduler.can_copy(staging, host):
+                    scheduler.submit(
+                        staging,
+                        host,
+                        priority=CopyPriority.WEIGHT_DEMAND,
+                        dependencies=tuple(dependencies),
+                        label=f"fsdp.weight.h2d bucket={bucket_id}",
+                    ).wait(compute)
+                else:
+                    # For example, an empty shard or a chunk smaller than an element.
+                    h2d = self.buffer.cpu_offload_h2d_stream
+                    h2d.wait_stream(compute)
+                    with torch.cuda.stream(h2d):
+                        if source.cpu_ready_event is not None:
+                            source.cpu_ready_event.wait(h2d)
+                        staging.copy_(host, non_blocking=True)
+                        ready = h2d.record_event()
+                    staging.record_stream(h2d)
+                    ready.wait(compute)
+        else:
+            staging = source.data
+
+        if staging is not target:
+            op = "online_cast" if staging.dtype != target.dtype else "install_prefetch"
+            with nvtx_range(lambda: f"fsdp.weight.{op} bucket={bucket_id}"):
+                target.copy_(staging)
+            staging.record_stream(compute)
+
     @torch.no_grad()
     def async_bucket_gather(self, bucket_id, bwd) -> None:
         """All-gather the bucket and set the items."""
@@ -5779,17 +6021,11 @@ class AllGatherPipeline:
         bucket = wbuf.fetch_bucket(set_param_data=True)
 
         if wbuf.cpu_offload:
-            # Reload the CPU copy (shard) of the weights into the bucket. The current
-            # (all-gather) stream already waits for the compute stream, i.e. for the
-            # previous users of the recycled bucket.
-            h2d_stream = self.buffer.cpu_offload_h2d_stream
-            h2d_stream.wait_stream(torch.cuda.current_stream())
+            local_shard = (
+                wbuf.get_shard_from_bucket(bucket) if wbuf.is_data_distributed else bucket.data
+            )
+            self._materialize_local_weights(bucket_id, bwd, local_shard)
             if wbuf.is_data_distributed:
-                # Reload the local shard into the bucket, then all-gather in-place.
-                local_shard = wbuf.get_shard_from_bucket(bucket)
-                torch.cuda.current_stream().wait_event(
-                    wbuf.reload_from_cpu(local_shard, h2d_stream)
-                )
                 param_gather_event = torch.distributed.all_gather_into_tensor(
                     output_tensor=bucket.data,
                     input_tensor=local_shard,
@@ -5797,8 +6033,7 @@ class AllGatherPipeline:
                     async_op=True,
                 )
             else:
-                # Un-sharded weights are reloaded entirely, no all-gather is needed.
-                param_gather_event = wbuf.reload_from_cpu(bucket.data, h2d_stream)
+                param_gather_event = torch.cuda.current_stream().record_event()
         else:
             # All-gather the module weights in each buffer shard into the allocated bucket.
             # Now each rank will have a copy of this FSDP unit module's weights.

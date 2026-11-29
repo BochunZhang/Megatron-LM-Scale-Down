@@ -763,6 +763,10 @@ class CheckpointWithoutOutput(object):
         self.outputs = outputs
         if isinstance(self.outputs, torch.Tensor):
             self.outputs = (self.outputs,)
+        for output in self.outputs:
+            # Views saved by an outer offload hook must keep this StorageImpl.
+            # The backward hook restores its contents after resize_(0).
+            output.untyped_storage()._megatron_recompute_output = True
         return outputs
 
     def _recompute(self, _):

@@ -524,8 +524,17 @@ class TransformerConfig(ModelParallelConfig):
     layer_by_layer_activation_nvme_path: str | None = None
     """Save layer-by-layer checkpoint boundary activations in NVMe scratch via pinned CPU memory."""
 
-    layer_by_layer_activation_nvme_backend: Literal["native", "deepspeed"] = "native"
+    layer_by_layer_activation_nvme_backend: Literal["native", "deepspeed", "rdma"] = "native"
     """File I/O backend for layer-by-layer NVMe activations."""
+
+    layer_by_layer_activation_policy: Literal["lazy", "greedy"] = "lazy"
+    """Start checkpoint copies after consumption (lazy) or at production (greedy)."""
+
+    layer_by_layer_recompute: Literal["full", "attention", "mlp", "attention-mlp", "selective"] = "full"
+    """Checkpoint a whole decoder layer, its two sublayers, or configured selective modules."""
+
+    layer_by_layer_recompute_group_size: int = 1
+    """Checkpoint one input per consecutive group of this many whole decoder layers."""
 
     recompute_granularity: Optional[Literal['full', 'selective']] = None
     """Determines which type of activation recompute to use.  Megatron-core supports 'selective'

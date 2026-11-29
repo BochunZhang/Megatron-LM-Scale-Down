@@ -204,11 +204,23 @@ class DistributedDataParallelConfig:
     fsdp_layer_by_layer_overlap_cpu_optimizer: bool = False
     """Start GraceAdam on each CPU bucket after its FP32 gradient shard arrives."""
 
+    fsdp_layer_by_layer_copy_chunk_bytes: int = 4 * 1024**2
+    """Maximum bytes in one priority DMA command in layer-major training. Zero disables it."""
+
+    fsdp_layer_by_layer_weight_cast: str = "post_step"
+    """BF16 compute-weight cast policy. Online gathers cast the FP32 master shard in place."""
+
     fsdp_nvme_path: str | None = None
     """Local NVMe directory for spilling the CPU-offloaded FSDP buffers."""
 
     fsdp_nvme_weights_only: bool = False
     """Store only compute weights on NVMe, with host staging for training."""
+
+    fsdp_nvme_optimizer_only: bool = False
+    """Store master weights and Adam moments on swap, with pinned CPU gradients."""
+
+    fsdp_nvme_backend: str = "native"
+    """Storage transport: native local NVMe or an RDMA-emulated SSD."""
 
     @property
     def fsdp_cpu_offload_weight(self) -> bool:

@@ -347,11 +347,12 @@ class MegatronFSDP(torch.nn.Module):
         self.cpu_offload_grad = self.ddp_config.fsdp_cpu_offload_grad
         self.cpu_offload_optimizer = "optimizer" in self.ddp_config.fsdp_cpu_offload
         self.layer_by_layer_cpu_optimizer = self.ddp_config.fsdp_layer_by_layer_cpu_optimizer
+        self.online_weight_cast = self.ddp_config.fsdp_layer_by_layer_weight_cast == "online"
         self._check_cpu_offload_config()
         if self.cpu_offload_grad and self.data_parallel_sharding_strategy == "optim":
             # A backward outside no_sync() must reduce its gradients.
             self.is_last_microbatch = True
-        if self.cpu_offload_weight or self.cpu_offload_grad:
+        if self.cpu_offload_weight or self.cpu_offload_grad or self.online_weight_cast:
             self.ddp_config.fsdp_double_buffer = True
         # Whether FSDP-unit parameters are released after use (forward and backward),
         # i.e. when they are sharded or offloaded to CPU.
@@ -378,6 +379,19 @@ class MegatronFSDP(torch.nn.Module):
     def _check_cpu_offload_config(self):
         """Check that the CPU offloading configuration is supported."""
         config = self.ddp_config
+        if config.fsdp_layer_by_layer_weight_cast not in ("post_step", "online"):
+            raise ValueError("FSDP weight cast must be post_step or online.")
+        if self.online_weight_cast and (
+            self.data_parallel_sharding_strategy != "optim_grads_params"
+            or self.dist_index.use_hybrid_fsdp
+            or config.fp8_param_gather
+            or self.mp_policy.main_params_dtype != torch.float32
+            or config.megatron_fsdp_cuda_graph_mode
+            or config.fsdp_nvme_weights_only
+            or config.nccl_ub
+            or config.fsdp_manual_registration
+        ):
+            raise ValueError("Online weight casting requires eager BF16 FSDP3 and FP32 master weights.")
         if config.fsdp_cpu_grad_accumulation and (
             not self.cpu_offload_grad
             or self.data_parallel_sharding_strategy not in ("optim_grads", "optim_grads_params")
@@ -399,7 +413,6 @@ class MegatronFSDP(torch.nn.Module):
             not config.fsdp_cpu_optimizer
             or not self.cpu_offload_grad
             or config.fsdp_cpu_grad_accumulation
-            or (config.fsdp_nvme_path is not None and not config.fsdp_nvme_weights_only)
             or not config.overlap_grad_reduce
             or config.megatron_fsdp_cuda_graph_mode
             or self.mp_policy.main_grads_dtype != torch.float32
@@ -416,10 +429,22 @@ class MegatronFSDP(torch.nn.Module):
             raise ValueError(
                 "Overlapped layer-by-layer GraceAdam requires CPU weight and gradient offload."
             )
+        if config.fsdp_nvme_backend not in ("native", "rdma"):
+            raise ValueError("FSDP swap backend must be native or rdma.")
+        if config.fsdp_nvme_backend == "rdma" and not config.fsdp_nvme_path:
+            raise ValueError("The RDMA FSDP backend requires a swap tier.")
         if config.fsdp_nvme_path is not None and (
-            not config.fsdp_nvme_path or not config.fsdp_cpu_optimizer or not self.cpu_offload_weight
+            not config.fsdp_nvme_path
+            or not config.fsdp_cpu_optimizer
+            or not (self.cpu_offload_weight or config.fsdp_nvme_optimizer_only)
         ):
-            raise ValueError("FSDP NVMe offload requires a directory, CPU AdamW and weight offload.")
+            raise ValueError("FSDP swap requires a path, CPU AdamW and a selected storage tier.")
+        if config.fsdp_nvme_optimizer_only and (
+            not config.fsdp_nvme_path
+            or config.fsdp_nvme_weights_only
+            or config.megatron_fsdp_cuda_graph_mode
+        ):
+            raise ValueError("Optimizer-only swap requires a path, eager mode and exclusive placement.")
         if config.fsdp_nvme_weights_only and (
             not config.fsdp_nvme_path or config.megatron_fsdp_cuda_graph_mode
         ):
@@ -1270,6 +1295,25 @@ class MegatronFSDP(torch.nn.Module):
 
         self.layer_by_layer_unit = layer_by_layer_unit
 
+        @contextmanager
+        def layer_by_layer_replay_unit(module: nn.Module):
+            """Restore one layer for boundary reconstruction without reducing gradients."""
+            assert self._active_layer_by_layer_unit is None
+            self.all_gather_and_wait_parameters_ready(
+                _param_list_for_submodule_unshard(module, "backward"),
+                prefetch=False,
+                bwd=True,
+            )
+            self._active_layer_by_layer_unit = module
+            try:
+                yield
+            finally:
+                self._active_layer_by_layer_unit = None
+                release_module_parameters(module, bwd=True)
+                release_module_parameters(module, bwd=False)
+
+        self.layer_by_layer_replay_unit = layer_by_layer_replay_unit
+
         fsdp_modules = []
         for name, module in root_module.named_modules():
             # Set post backward hook for TE grouped gemm if enabled comm overlap
@@ -1616,7 +1660,7 @@ class MegatronFSDP(torch.nn.Module):
 
         # Synchronize parameter all-gather operations for all model parameters,
         # which are triggered during the backward pass for FSDP.
-        if self.ddp_config.overlap_param_gather:
+        if self.ddp_config.overlap_param_gather or self.param_and_grad_buffer.copy_scheduler is not None:
             self.synchronize_param_gather()
 
         # Before the optimizer.step(), replace raw module parameters with distributed
@@ -1731,7 +1775,7 @@ class MegatronFSDP(torch.nn.Module):
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
         """Load master weights into their existing shards and commit the CPU copies."""
-        if self.ddp_config.fsdp_cpu_offload:
+        if self.ddp_config.fsdp_cpu_offload or self.online_weight_cast:
             if assign:
                 raise ValueError("assign=True is incompatible with Megatron-FSDP CPU offload.")
             # Load into the authoritative DTensors and invalidate any gathered

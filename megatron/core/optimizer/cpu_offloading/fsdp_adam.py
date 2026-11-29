@@ -12,6 +12,7 @@ import torch
 from torch.distributed.tensor import DTensor
 from torch.optim._functional import adamw
 
+from megatron.core.distributed.fsdp.src.megatron_fsdp.storage_queue import StoragePriority
 from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import nvtx_range
 
 _MOMENTS = ("exp_avg", "exp_avg_sq")
@@ -114,7 +115,7 @@ class FSDPCPUAdam(torch.optim.AdamW):
             return None
         data = torch.empty((2, master.data_size), dtype=master.dtype, device="cpu")
         if load:
-            return master.nvme.read(f"adam-{master.bucket_id}", data)
+            return master.nvme.read(f"adam-{master.bucket_id}", data, priority=StoragePriority.OPTIMIZER_READ)
         return data.zero_()
 
     @staticmethod
@@ -211,16 +212,19 @@ class FSDPCPUAdam(torch.optim.AdamW):
         groups = {param: group for group in self.param_groups for param in group["params"]}
         by_group = self._group_bucket_params(params, groups, offloaded_grad_ready=True)
         if by_group:
+            weight_data = master.read_cpu_data(priority=StoragePriority.OPTIMIZER_READ)
             self._update_bucket(
                 groups,
                 buffers,
                 bucket,
                 params,
                 by_group,
-                master.read_cpu_data(),
+                weight_data,
                 bucket.main_grad_buffer.read_cpu_data(),
                 publish=False,
             )
+            if master.nvme is not None:
+                master.store_cpu_data(weight_data, priority=StoragePriority.OPTIMIZER_WRITE)
             return buffers, bucket
         return None
 
@@ -300,10 +304,16 @@ class FSDPCPUAdam(torch.optim.AdamW):
                     grace_updates,
                     label=lambda: f"GraceAdam bucket={master.bucket_id} {bucket.nvtx_label}",
                 )
+        if not on_gpu and moments is not None:
+            master.nvme.write(
+                f"adam-{master.bucket_id}", moments, priority=StoragePriority.OPTIMIZER_WRITE
+            )
         if not publish:
             return
         if on_gpu:
             wbuf = bucket.model_weight_buffer
+            if wbuf.online_cast:
+                return
             if wbuf.cpu_offload:
                 wbuf.data = torch.zeros(wbuf.data_size, dtype=wbuf.dtype, device=wbuf.device)
             for param in bucket.params:
@@ -313,8 +323,6 @@ class FSDPCPUAdam(torch.optim.AdamW):
             if wbuf.cpu_offload:
                 buffers._offload_updated_model_weights(wbuf)
         else:
-            if moments is not None:
-                master.nvme.write(f"adam-{master.bucket_id}", moments)
             buffers.commit_cpu_optimizer_bucket(bucket, weight_data)
 
     def _step_layer_by_layer(self, groups):
@@ -338,15 +346,20 @@ class FSDPCPUAdam(torch.optim.AdamW):
             completed = task.result()
             if completed is not None:
                 buffers, bucket = completed
-                buffers.commit_cpu_optimizer_bucket(
-                    bucket, bucket.main_weight_buffer.read_cpu_data()
-                )
+                if not getattr(bucket.model_weight_buffer, "online_cast", False):
+                    master = bucket.main_weight_buffer
+                    buffers.commit_cpu_optimizer_bucket(
+                        bucket,
+                        master.read_cpu_data(priority=StoragePriority.OPTIMIZER_READ),
+                        store_master=master.nvme is None,
+                    )
         self._pending_cpu_buckets.clear()
 
         # Remaining CPU grad views reference the finalized FP32 shards.
         for active in cpu_buckets:
             _, bucket, _, _ = active
-            self._update_bucket(groups, *active, bucket.main_weight_buffer.read_cpu_data(), None)
+            weight_data = bucket.main_weight_buffer.read_cpu_data(priority=StoragePriority.OPTIMIZER_READ)
+            self._update_bucket(groups, *active, weight_data, None)
 
     @torch.no_grad()
     def step(self, closure=None) -> None:
@@ -360,7 +373,7 @@ class FSDPCPUAdam(torch.optim.AdamW):
         for buffers, bucket, params, by_group in self._active_bucket_groups(groups):
             master = bucket.main_weight_buffer
             gbuf = bucket.main_grad_buffer
-            cpu_master = master.read_cpu_data()
+            cpu_master = master.read_cpu_data(priority=StoragePriority.OPTIMIZER_READ)
             with nvtx_range(lambda: f"fsdp.cpu_optimizer.gradient_d2h bucket={master.bucket_id}"):
                 # Finalize, unscale and clip use the usual Megatron collectives.
                 # When main grads already match Adam's dtype, the clipped views
@@ -450,4 +463,6 @@ class FSDPCPUAdam(torch.optim.AdamW):
                         view.copy_(value.flatten())
                         del state[key]
             if moments is not None:
-                master.nvme.write(f"adam-{master.bucket_id}", moments)
+                master.nvme.write(
+                    f"adam-{master.bucket_id}", moments, priority=StoragePriority.OPTIMIZER_WRITE
+                )

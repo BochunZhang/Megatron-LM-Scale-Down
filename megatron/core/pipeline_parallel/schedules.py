@@ -6,6 +6,7 @@ from functools import partial
 from typing import Callable, Dict, Iterator, List, Optional, Union
 
 import torch
+from torch.autograd.graph import saved_tensors_hooks
 from torch.autograd.variable import Variable
 from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
@@ -901,15 +902,16 @@ class _LayerByLayerBoundary(torch.autograd.Function):
     """Collect a stage input gradient without retaining the input's activation storage."""
 
     @staticmethod
-    def forward(ctx, _anchor, value, grad_slots, microbatch):
+    def forward(ctx, _anchor, value, grad_slots, microbatch, stash_gradient):
         ctx.grad_slots = grad_slots
         ctx.microbatch = microbatch
+        ctx.stash_gradient = stash_gradient
         return value
 
     @staticmethod
     def backward(ctx, grad):
-        ctx.grad_slots[ctx.microbatch] = grad
-        return None, None, None, None
+        ctx.grad_slots[ctx.microbatch] = ctx.stash_gradient(grad)
+        return None, None, None, None, None
 
 
 @nvtx_decorator()
@@ -955,7 +957,24 @@ def layer_by_layer_forward_backward_no_pipelining(
     config = get_model_config(model)
     if getattr(config, "moe_enable_routing_replay", False) or getattr(config, "moe_paged_stash", False):
         raise ValueError("Layer-by-layer scheduling does not support MoE routing replay or paged stash.")
+    is_moe = bool(getattr(config, "num_moe_experts", None))
     activation_nvme_path = getattr(config, "layer_by_layer_activation_nvme_path", None)
+    activation_nvme_backend = getattr(config, "layer_by_layer_activation_nvme_backend", "native")
+    activation_policy = getattr(config, "layer_by_layer_activation_policy", "lazy")
+    recompute = getattr(config, "layer_by_layer_recompute", "full")
+    group_size = getattr(config, "layer_by_layer_recompute_group_size", 1)
+    if activation_nvme_backend not in ("native", "deepspeed", "rdma"):
+        raise ValueError("Layer-by-layer activation storage must use native, deepspeed, or rdma.")
+    if activation_policy not in ("lazy", "greedy"):
+        raise ValueError("Layer-by-layer activation policy must be lazy or greedy.")
+    if recompute not in ("full", "attention", "mlp", "attention-mlp", "selective"):
+        raise ValueError("Invalid layer-by-layer recompute policy.")
+    retains_layer_graph = recompute in ("attention", "mlp", "selective")
+    if group_size < 1 or (group_size > 1 and recompute != "full"):
+        raise ValueError("Layer-by-layer recompute groups require full recompute and a positive size.")
+    if recompute == "selective" and getattr(config, "recompute_granularity", None) != "selective":
+        raise ValueError("Layer-by-layer selective recompute requires recompute_granularity=selective.")
+    grouped = group_size > 1 and not forward_only
     offload_activations = not forward_only and (
         getattr(config, "layer_by_layer_activation_offload", False)
         or activation_nvme_path is not None
@@ -966,9 +985,9 @@ def layer_by_layer_forward_backward_no_pipelining(
             return activation_offload.checkpoint(group_id, name, microbatch=microbatch)
         return contextlib.nullcontext()
 
-    def activation_backward_group(group_id: int):
+    def activation_backward_group(group_id: int, *, reuse_loaded: bool = False):
         if activation_offload is not None:
-            return activation_offload.backward_group(group_id)
+            return activation_offload.backward_group(group_id, reuse_loaded=reuse_loaded)
         return contextlib.nullcontext()
 
     fsdp = find_megatron_fsdp(model)
@@ -1062,9 +1081,11 @@ def layer_by_layer_forward_backward_no_pipelining(
 
         # AccumulateGrad holds its leaf tensor and therefore its GPU storage.
         # Use a storage-free gradient edge for checkpoints offloaded to CPU or NVMe.
-        grad_slots: list[torch.Tensor | None] = [None] * len(outputs)
+        grad_slots = [None] * len(outputs)
         inputs = tuple(
-            _LayerByLayerBoundary.apply(anchor, value.detach(), grad_slots, mb)
+            _LayerByLayerBoundary.apply(
+                anchor, value.detach(), grad_slots, mb, activation_offload.stash_gradient
+            )
             for mb, value in enumerate(outputs)
         )
 
@@ -1107,7 +1128,7 @@ def layer_by_layer_forward_backward_no_pipelining(
         forward_states = tracker.get_states()
         router_forward, router_recompute = (
             router_checkpoint_contexts()
-            if getattr(config, "num_moe_experts", None)
+            if is_moe
             else (contextlib.nullcontext(), contextlib.nullcontext())
         )
 
@@ -1128,12 +1149,204 @@ def layer_by_layer_forward_backward_no_pipelining(
 
         return forward(), recompute()
 
+    def make_weight_pack(unit):
+        # An all-gather can rebind a parameter to a different slot before
+        # backward. Keep a logical view of its live parameter, not the slot.
+        offsets = {}
+        for param in unit.parameters():
+            if param.numel():
+                storage = param.untyped_storage().data_ptr()
+                offsets.setdefault(storage, []).append(param)
+
+        def pack_weight(tensor):
+            if not tensor.numel():
+                return None
+            params = offsets.get(tensor.untyped_storage().data_ptr(), ())
+            first = tensor.storage_offset()
+            last = first + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+            for param in params:
+                offset = param.storage_offset()
+                if tensor.dtype == param.dtype and offset <= first <= last < offset + param.numel():
+                    shape, strides, delta = tensor.shape, tensor.stride(), first - offset
+
+                    def restore():
+                        return param.detach().as_strided(
+                            shape, strides, param.storage_offset() + delta
+                        )
+
+                    return restore
+            if params:
+                raise RuntimeError("Selective recompute cannot retain this FSDP weight view.")
+            return None
+
+        return pack_weight
+
+    def forward_partitioned(layer_index, mb, plan, value):
+        stage = f"transformer.{layer_index}"
+
+        def checkpoint_part(function, tensor, name):
+            if recompute not in (name, "attention-mlp"):
+                return function(tensor)
+            return checkpoint(
+                function,
+                tensor,
+                use_reentrant=False,
+                context_fn=partial(decoder_checkpoint_contexts, mb, f"{stage}.{name}"),
+            )
+
+        unit = plan.layer_module(layer_index) if fsdp is not None and retains_layer_graph else None
+        pack_weight = make_weight_pack(unit) if unit is not None else None
+
+        def pack_other(tensor):
+            if getattr(tensor.untyped_storage(), "_megatron_recompute_output", False):
+                # The module discards this storage in forward and restores it
+                # in backward. Copying would retain a redundant activation or
+                # read a resized buffer with no live data.
+                return tensor.detach()
+            return pack_weight(tensor) if pack_weight is not None else None
+
+        if activation_offload is not None:
+            scope = activation_offload.checkpoint(
+                layer_index,
+                stage,
+                microbatch=mb,
+                pack_other=pack_other if retains_layer_graph else None,
+            )
+        elif pack_weight is not None:
+            scope = saved_tensors_hooks(
+                lambda tensor: (saved if (saved := pack_other(tensor)) is not None else tensor.detach()),
+                lambda saved: saved() if callable(saved) else saved,
+            )
+        else:
+            scope = contextlib.nullcontext()
+        with scope:
+            if recompute == "selective":
+                return plan.forward_layer(layer_index, value)
+            return plan.forward_layer(layer_index, value, checkpoint_part=checkpoint_part)
+
+    def replay_context(value, mb, stage):
+        # The original layer-major order differs from group replay order. Keep
+        # the full per-microbatch RNG state and consume router statistics once,
+        # when constructing the graph that actually computes gradients.
+        tracker = tensor_parallel.get_cuda_rng_tracker()
+        states = tracker.get_states().copy()
+        cpu_rng = torch.get_rng_state()
+        devices = [value.device] if value.is_cuda else []
+        device_rng = torch.cuda.get_rng_state(value.device) if devices else None
+        router_forward, router_replay = (
+            router_checkpoint_contexts()
+            if is_moe
+            else (contextlib.nullcontext(), contextlib.nullcontext())
+        )
+
+        @contextlib.contextmanager
+        def replay(*, grad_enabled):
+            current_states = tracker.get_states()
+            tracker.set_states(states.copy())
+            try:
+                with (
+                    torch.random.fork_rng(devices=devices),
+                    torch.set_grad_enabled(grad_enabled),
+                    router_replay if grad_enabled else contextlib.nullcontext(),
+                    autocast(),
+                    nvtx_range(f"recompute.microbatch.{mb}.{stage}"),
+                ):
+                    torch.set_rng_state(cpu_rng)
+                    if device_rng is not None:
+                        torch.cuda.set_rng_state(device_rng, devices[0])
+                    yield
+            finally:
+                tracker.set_states(current_states)
+
+        return router_forward, replay
+
+    def prime_boundary(layer_index, mb, tensor):
+        if activation_offload is None:
+            return
+        if grouped and layer_index != num_layers and layer_index % group_size:
+            return
+        name = "output" if layer_index == num_layers else f"transformer.{layer_index}"
+        activation_offload.prime(layer_index, name, microbatch=mb, tensor=tensor)
+
+    def forward_grouped(layer_index, inputs):
+        stage = f"transformer.{layer_index}"
+        outputs, boundaries, replay_scopes = [], [], []
+        for mb, (plan, value) in enumerate(zip(plans, inputs, strict=True)):
+            router_scope, replay = replay_context(value, mb, stage)
+            replay_scopes.append(replay)
+            scope = (
+                activation_checkpoint(layer_index, stage, microbatch=mb)
+                if layer_index % group_size == 0
+                else contextlib.nullcontext()
+            )
+            value = value.detach()
+            with scope as save, router_scope, autocast(), nvtx_range(f"fwd.microbatch.{mb}.{stage}"):
+                if layer_index % group_size == 0:
+                    boundaries.append(save(value) if save is not None else value)
+                output = plan.forward_layer(layer_index, value).detach()
+            prime_boundary(layer_index + 1, mb, output)
+            outputs.append(output)
+        if boundaries:
+            group_boundaries[layer_index] = tuple(boundaries)
+        replay_layers[layer_index] = tuple(replay_scopes)
+        return tuple(outputs)
+
+    def backward_grouped(grad_outputs):
+        for begin in reversed(range(0, num_layers, group_size)):
+            end = min(begin + group_size, num_layers)
+            with activation_backward_group(begin):
+                boundaries = group_boundaries.pop(begin)
+                if activation_offload is not None:
+                    boundaries = tuple(
+                        reversed(tuple(activation_offload.restore(saved) for saved in reversed(boundaries)))
+                    )
+            replay_inputs = [boundaries]
+            for index in range(begin, end - 1):
+                scope = (
+                    fsdp.layer_by_layer_replay_unit(plans[0].layer_module(index))
+                    if fsdp is not None
+                    else contextlib.nullcontext()
+                )
+                values = []
+                with scope:
+                    for mb, (plan, value) in enumerate(zip(plans, replay_inputs[-1], strict=True)):
+                        with replay_layers[index][mb](grad_enabled=False):
+                            values.append(plan.forward_layer(index, value))
+                replay_inputs.append(tuple(values))
+                del values, value
+            del boundaries
+            for index in reversed(range(begin, end)):
+                stage = f"transformer.{index}"
+                scope = (
+                    fsdp.layer_by_layer_unit(plans[0].layer_module(index), backward=True)
+                    if fsdp is not None
+                    else contextlib.nullcontext()
+                )
+                inputs, take_gradients = stage_inputs(replay_inputs.pop())
+                outputs = [None] * len(inputs)
+                if activation_offload is not None:
+                    grad_outputs = activation_offload.prefetch_gradients(grad_outputs)
+                with scope, backward_stage(stage):
+                    for mb in reversed(range(len(inputs))):
+                        with replay_layers[index][mb](grad_enabled=True):
+                            outputs[mb] = plans[mb].forward_layer(index, inputs[mb])
+                        trace_microbatch_backward(mb, stage, outputs[mb], inputs[mb])
+                    if activation_offload is not None:
+                        grad_outputs = activation_offload.restore_gradients(grad_outputs)
+                    torch.autograd.backward(outputs, grad_outputs)
+                grad_outputs = take_gradients()
+                del outputs, inputs
+        return grad_outputs
+
     # Acquire the swap immediately before the scope that drains it on exit.
     activation_offload = (
         LayerByLayerActivationOffload(
             nvme_path=activation_nvme_path,
-            nvme_backend=getattr(config, "layer_by_layer_activation_nvme_backend", "native"),
+            nvme_backend=activation_nvme_backend,
             model=model,
+            policy=activation_policy,
+            copy_scheduler=getattr(fsdp.param_and_grad_buffer, "copy_scheduler", None)
+            if fsdp is not None else None,
         )
         if offload_activations
         else None
@@ -1151,11 +1364,21 @@ def layer_by_layer_forward_backward_no_pipelining(
         input_gradients: Callable[[], tuple[torch.Tensor | None, ...]] = tuple
         unit = None
         num_layers = plans[0].num_layers()
+        grouped = grouped and num_layers > 0
+        group_boundaries = {}
+        replay_layers = {}
         if activation_offload is not None:
-            # Each decoder layer and the output group save their input boundary.
-            activation_offload.reserve_nvme(hidden_states, num_groups=num_layers + 1)
+            num_boundaries = (num_layers + group_size - 1) // group_size
+            if recompute == "attention-mlp":
+                num_boundaries *= 2
+            # The output head also retains one checkpoint input.
+            activation_offload.reserve_nvme(hidden_states, num_groups=num_boundaries + 1)
+            if num_layers and recompute != "selective":
+                for mb, value in enumerate(hidden_states):
+                    prime_boundary(0, mb, value)
+                del value
         for layer_index in range(num_layers):
-            if not forward_only:
+            if not forward_only and (not grouped or layer_index == 0):
                 stages.append((layer_index, unit, input_gradients, backward_roots(hidden_states)))
             unit = plans[0].layer_module(layer_index) if fsdp is not None else None
             weight_scope = (
@@ -1166,7 +1389,9 @@ def layer_by_layer_forward_backward_no_pipelining(
             with weight_scope, nvtx_range(f"forward.transformer.{layer_index}"):
                 if forward_only:
                     hidden_states = forward_layer(layer_index, *hidden_states)
-                elif not offload_activations:
+                elif grouped:
+                    hidden_states = forward_grouped(layer_index, hidden_states)
+                elif not offload_activations and recompute == "full" and not is_moe:
                     inputs, input_gradients = stage_inputs(hidden_states)
                     hidden_states = tensor_parallel.checkpoint(
                         partial(forward_layer, layer_index), False, *inputs
@@ -1184,7 +1409,10 @@ def layer_by_layer_forward_backward_no_pipelining(
                             # CPU offload overlaps reloads with the first decoder
                             # microbatch's replay from its resident input.
                             keep_input = (
-                                activation_nvme_path is None
+                                offload_activations
+                                and activation_nvme_path is None
+                                and activation_policy == "lazy"
+                                and recompute == "full"
                                 and layer_index == num_layers - 1
                                 and mb == num_microbatches - 1
                             )
@@ -1193,13 +1421,19 @@ def layer_by_layer_forward_backward_no_pipelining(
                                 if keep_input
                                 else activation_checkpoint(layer_index, stage, microbatch=mb)
                             )
-                            with offload_scope:
-                                output = checkpoint(
-                                    partial(plan.forward_layer, layer_index),
-                                    value,
-                                    use_reentrant=False,
-                                    context_fn=partial(decoder_checkpoint_contexts, mb, stage),
-                                )
+                            if recompute == "full":
+                                with offload_scope:
+                                    output = checkpoint(
+                                        partial(plan.forward_layer, layer_index),
+                                        value,
+                                        use_reentrant=False,
+                                        context_fn=partial(decoder_checkpoint_contexts, mb, stage),
+                                    )
+                            else:
+                                with nvtx_range(f"fwd.microbatch.{mb}.{stage}"):
+                                    output = forward_partitioned(layer_index, mb, plan, value)
+                            if recompute != "selective" or layer_index + 1 == num_layers:
+                                prime_boundary(layer_index + 1, mb, output)
                             trace_microbatch_backward(mb, stage, output, value)
                             outputs.append(output)
                             del value
@@ -1212,7 +1446,8 @@ def layer_by_layer_forward_backward_no_pipelining(
         if forward_only:
             head_inputs = hidden_states
         else:
-            stages.append((num_layers, unit, input_gradients, backward_roots(hidden_states)))
+            if not grouped:
+                stages.append((num_layers, unit, input_gradients, backward_roots(hidden_states)))
             head_inputs, input_gradients = stage_inputs(hidden_states)
         del hidden_states
 
@@ -1264,6 +1499,8 @@ def layer_by_layer_forward_backward_no_pipelining(
             if fsdp is not None and fsdp.layer_by_layer_cpu_optimizer:
                 fsdp.reduce_completed_stage_gradients(plans[0].output_parameters())
             del losses
+            if grouped:
+                input_gradients = partial(backward_grouped, input_gradients())
             while stages:
                 grad_outputs = input_gradients()
                 stage_index, unit, input_gradients, outputs = stages.pop()
@@ -1274,13 +1511,18 @@ def layer_by_layer_forward_backward_no_pipelining(
                 )
                 stage = f"transformer.{stage_index - 1}" if stage_index else "embedding"
                 activation_scope = (
-                    activation_backward_group(stage_index - 1)
+                    activation_backward_group(stage_index - 1, reuse_loaded=retains_layer_graph)
                     if stage_index
                     else contextlib.nullcontext()
                 )
-                # The CPU activation path queues its first reload before waiting for weights.
-                with activation_scope, weight_scope, backward_stage(stage):
-                    torch.autograd.backward(outputs, grad_outputs)
+                # Publish checkpoint and dy reloads before waiting for model weights.
+                with activation_scope:
+                    if activation_offload is not None:
+                        grad_outputs = activation_offload.prefetch_gradients(grad_outputs)
+                    with weight_scope, backward_stage(stage):
+                        if activation_offload is not None:
+                            grad_outputs = activation_offload.restore_gradients(grad_outputs)
+                        torch.autograd.backward(outputs, grad_outputs)
                 del outputs, grad_outputs
     if not forward_only:
         if fsdp is not None:
