@@ -3578,9 +3578,13 @@ def _add_experimental_args(parser):
                        help="Run AdamW on CPU-resident FSDP master weights.")
     group.add_argument("--fsdp-layer-by-layer-copy-chunk-bytes", type=int, default=4 * 1024**2,
                        help="Maximum bytes per priority CUDA copy, or zero to disable chunking.")
-    group.add_argument("--fsdp-layer-by-layer-weight-cast", default="post_step",
-                       choices=("post_step", "online"),
-                       help="Cast FSDP compute weights after optimizer update or at gather time.")
+    group.add_argument(
+        "--fsdp-layer-by-layer-weight-cast",
+        default="offline",
+        choices=("offline", "online", "post_step"),
+        help="Cast FP32 master weights to BF16 after the optimizer (offline, default) or on "
+        "GPU before all-gather (online). post_step is a legacy alias for offline.",
+    )
     group.add_argument("--fsdp-nvme-path", type=str,
                        help="Directory for local NVMe swap, or a nonempty label for RDMA swap.")
     group.add_argument("--fsdp-nvme-backend", choices=("native", "rdma"), default="native",

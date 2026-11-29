@@ -379,8 +379,11 @@ class MegatronFSDP(torch.nn.Module):
     def _check_cpu_offload_config(self):
         """Check that the CPU offloading configuration is supported."""
         config = self.ddp_config
-        if config.fsdp_layer_by_layer_weight_cast not in ("post_step", "online"):
-            raise ValueError("FSDP weight cast must be post_step or online.")
+        # Legacy recipes can assign this field after dataclass initialization.
+        if config.fsdp_layer_by_layer_weight_cast == "post_step":
+            config.fsdp_layer_by_layer_weight_cast = "offline"
+        if config.fsdp_layer_by_layer_weight_cast not in ("offline", "online"):
+            raise ValueError("FSDP weight cast must be offline or online.")
         if self.online_weight_cast and (
             self.data_parallel_sharding_strategy != "optim_grads_params"
             or self.dist_index.use_hybrid_fsdp

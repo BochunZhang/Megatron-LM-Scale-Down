@@ -267,8 +267,9 @@ class DistributedDataParallelConfig:
     fsdp_layer_by_layer_copy_chunk_bytes: int = 4 * 1024**2
     """Maximum bytes in one priority DMA command in layer-major training. Zero disables it."""
 
-    fsdp_layer_by_layer_weight_cast: str = "post_step"
-    """BF16 compute-weight cast policy. Online gathers cast the FP32 master shard in place."""
+    fsdp_layer_by_layer_weight_cast: str = "offline"
+    """Cast the FP32 master shard to BF16 after an optimizer update (offline), or on
+    the GPU immediately before the BF16 all-gather (online)."""
 
     fsdp_nvme_path: str | None = None
     """Local NVMe directory for spilling the CPU-offloaded FSDP buffers."""
@@ -292,6 +293,9 @@ class DistributedDataParallelConfig:
 
     def __post_init__(self):
         import os
+
+        if self.fsdp_layer_by_layer_weight_cast == "post_step":
+            self.fsdp_layer_by_layer_weight_cast = "offline"
 
         """Check the validity of the config."""
         if self.reuse_grad_buf_for_mxfp8_param_ag:
