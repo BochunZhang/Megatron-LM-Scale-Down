@@ -367,6 +367,49 @@ def cuda_device():
 
 
 @pytest.mark.parametrize("policy", ["lazy", "greedy"])
+def test_layer_by_layer_grouped_cpu_offload_saves_only_boundaries(cuda_device, monkeypatch, policy):
+    model = _Model()
+    model.layers.append(nn.Linear(4, 4))
+    model.config.num_layers = len(model.layers)
+    model.to(cuda_device)
+    reference = deepcopy(model)
+    model.config.layer_by_layer_activation_offload = True
+    model.config.layer_by_layer_activation_policy = policy
+    model.config.layer_by_layer_recompute_group_size = 2
+
+    batches = [torch.tensor(ids, device=cuda_device) for ids in ((1, 2), (3, 4, 5), (6,))]
+    group = SimpleNamespace(size=lambda: 1)
+    pg_collection = SimpleNamespace(tp=None, pp=group, cp=group)
+    offload = fine_grained_activation_offload.LayerByLayerActivationOffload
+    offload_to_host = offload._offload_to_host
+    saved = Counter()
+
+    def track_offload(manager, tensor, name):
+        saved[name.split()[0]] += 1
+        return offload_to_host(manager, tensor, name)
+
+    monkeypatch.setattr(offload, "_offload_to_host", track_offload)
+
+    def run(schedule, module):
+        return schedule(
+            forward_step_func=_forward_step,
+            data_iterator=iter(enumerate(batches)),
+            model=module,
+            num_microbatches=len(batches),
+            seq_length=3,
+            micro_batch_size=1,
+            pg_collection=pg_collection,
+        )
+
+    losses = run(layer_by_layer_forward_backward_no_pipelining, model)
+    expected_losses = run(forward_backward_no_pipelining, reference)
+    assert saved == dict.fromkeys(("transformer.0", "transformer.2", "output"), len(batches))
+    torch.testing.assert_close(losses, expected_losses)
+    for param, ref_param in zip(model.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(param.grad, ref_param.grad)
+
+
+@pytest.mark.parametrize("policy", ["lazy", "greedy"])
 def test_layer_by_layer_checkpoint_reloads_only_the_current_group(monkeypatch, policy):
     class Stream:
         def wait_event(self, event):

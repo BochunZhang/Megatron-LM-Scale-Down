@@ -1274,16 +1274,14 @@ def layer_by_layer_forward_backward_no_pipelining(
         for mb, (plan, value) in enumerate(zip(plans, inputs, strict=True)):
             router_scope, replay = replay_context(value, mb, stage)
             replay_scopes.append(replay)
-            scope = (
-                activation_checkpoint(layer_index, stage, microbatch=mb)
-                if layer_index % group_size == 0
-                else contextlib.nullcontext()
-            )
             value = value.detach()
-            with scope as save, router_scope, autocast(), nvtx_range(f"fwd.microbatch.{mb}.{stage}"):
-                if layer_index % group_size == 0:
-                    boundaries.append(save(value) if save is not None else value)
+            with router_scope, autocast(), nvtx_range(f"fwd.microbatch.{mb}.{stage}"):
                 output = plan.forward_layer(layer_index, value).detach()
+            if layer_index % group_size == 0:
+                # Group replay consumes one explicit boundary per microbatch.
+                # Keep the offload hooks out of the layer forward.
+                with activation_checkpoint(layer_index, stage, microbatch=mb) as save:
+                    boundaries.append(save(value) if save is not None else value)
             prime_boundary(layer_index + 1, mb, output)
             outputs.append(output)
         if boundaries:
