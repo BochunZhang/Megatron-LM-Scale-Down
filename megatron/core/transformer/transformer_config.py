@@ -539,6 +539,9 @@ class TransformerConfig(ModelParallelConfig):
     layer_by_layer_recompute_group_size: int = 1
     """Checkpoint one input per consecutive group of this many whole decoder layers."""
 
+    layer_by_layer_prefetch_nvme_groups: bool = False
+    """Read the next native NVMe checkpoint group during the current group's backward."""
+
     recompute_granularity: Optional[Literal['full', 'selective']] = None
     """Determines which type of activation recompute to use.  Megatron-core supports 'selective'
     activation checkpointing where the submodules set in --recompute-modules is checkpointed.

@@ -198,8 +198,13 @@ class DistributedDataParallelConfig:
     """Update FSDP-owned master weights with CPU AdamW."""
 
     fsdp_layer_by_layer_cpu_optimizer: bool = False
-    """Reduce gradients at layer-by-layer stage boundaries, keeping decoder layer 0
-    gradients and optimizer on the GPU and offloading other reduced shards to CPU as FP32."""
+    """Reduce gradients at layer-by-layer stage boundaries and offload CPU-updated shards as FP32."""
+
+    fsdp_layer_by_layer_gpu_optimizer_layers: int = 1
+    """Keep the first N decoder layers' master weights, gradients and Adam state on GPU."""
+
+    fsdp_layer_by_layer_gpu_optimizer_embedding: bool = False
+    """Keep the input embedding's optimizer and gradient on GPU at the end of backward."""
 
     fsdp_layer_by_layer_overlap_cpu_optimizer: bool = False
     """Start GraceAdam on each CPU bucket after its FP32 gradient shard arrives."""

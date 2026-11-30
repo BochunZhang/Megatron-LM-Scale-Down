@@ -967,6 +967,14 @@ def layer_by_layer_forward_backward_no_pipelining(
     recompute = getattr(config, "layer_by_layer_recompute", "full")
     group_size = getattr(config, "layer_by_layer_recompute_group_size", 1)
     graph_level = 0 if forward_only else getattr(config, "layer_by_layer_cuda_graph_level", 0)
+    prefetch_nvme_groups = getattr(config, "layer_by_layer_prefetch_nvme_groups", False)
+    if prefetch_nvme_groups and (
+        not activation_nvme_path
+        or activation_nvme_backend != "native"
+        or group_size <= 1
+        or graph_level not in (0, 2)
+    ):
+        raise ValueError("Checkpoint group read-ahead requires grouped recompute with native NVMe and Graph L0 or L2.")
     if activation_nvme_backend not in ("native", "deepspeed", "rdma"):
         raise ValueError("Layer-by-layer activation storage must use native, deepspeed, or rdma.")
     if activation_policy not in ("lazy", "greedy"):
@@ -1014,11 +1022,11 @@ def layer_by_layer_forward_backward_no_pipelining(
             or config.delay_wgrad_compute
             or config.recompute_granularity is not None
             or recompute != "full"
-            or group_size != 1
+            or (group_size != 1 and graph_level != 2)
         ):
             raise ValueError(
                 "Layer-by-layer CUDA graphs require dense FSDP3 layers without dropout or "
-                "fused/delayed wgrad and full recompute with one layer per checkpoint."
+                "fused/delayed wgrad and full recompute. Grouped checkpoints require level 2."
             )
         if graph_level == 1 and (
             not fsdp.ddp_config.megatron_fsdp_cuda_graph_mode
@@ -1346,8 +1354,10 @@ def layer_by_layer_forward_backward_no_pipelining(
     def graph_layer(layer, tensor, mask, rotary):
         return layer(hidden_states=tensor, attention_mask=mask, rotary_pos_emb=rotary)[0]
 
-    def graph_forward(layer_index, inputs):
+    def graph_forward(layer_index, inputs, *, reconstruct=False):
         stage = f"transformer.{layer_index}"
+        # Reconstruction uses the backward FSDP gather and owns its capture.
+        phase = "reconstruct" if reconstruct else "forward"
         layer = plans[0].layer_module(layer_index)
         params = tuple(layer.parameters())
         outputs, boundaries = [], []
@@ -1361,13 +1371,17 @@ def layer_by_layer_forward_backward_no_pipelining(
                 (inputs[mb], plans[mb].attention_mask, plans[mb].rotary_pos_emb)
                 for mb in microbatches
             )
-            result = graphs.run_stage(("forward", layer_index, microbatches), args, params, compute)
+            result = graphs.run_stage((phase, layer_index, microbatches), args, params, compute)
+            outputs.extend(result)
+            if reconstruct:
+                continue
             for mb, output in zip(microbatches, result, strict=True):
-                with activation_checkpoint(layer_index, stage, microbatch=mb) as save:
-                    boundaries.append(save(inputs[mb]) if save is not None else inputs[mb])
+                if layer_index % group_size == 0:
+                    with activation_checkpoint(layer_index, stage, microbatch=mb) as save:
+                        boundaries.append(save(inputs[mb]) if save is not None else inputs[mb])
                 prime_boundary(layer_index + 1, mb, output)
-                outputs.append(output)
-        group_boundaries[layer_index] = tuple(boundaries)
+        if boundaries:
+            group_boundaries[layer_index] = tuple(boundaries)
         return tuple(outputs)
 
     def graph_backward(index, inputs, grad_outputs):
@@ -1434,7 +1448,7 @@ def layer_by_layer_forward_backward_no_pipelining(
     def backward_grouped(grad_outputs):
         for begin in reversed(range(0, num_layers, group_size)):
             end = min(begin + group_size, num_layers)
-            if graph_level in (2, 3):
+            if graph_level in (2, 3) and group_size == 1:
                 stage = f"transformer.{begin}"
                 with activation_backward_group(begin):
                     boundaries = group_boundaries.pop(begin)
@@ -1450,6 +1464,8 @@ def layer_by_layer_forward_backward_no_pipelining(
                     boundaries = tuple(
                         reversed(tuple(activation_offload.restore(saved) for saved in reversed(boundaries)))
                     )
+                    if prefetch_nvme_groups and begin >= group_size:
+                        activation_offload.prefetch_nvme_group(begin - group_size)
             replay_inputs = [boundaries]
             for index in range(begin, end - 1):
                 scope = (
@@ -1457,13 +1473,16 @@ def layer_by_layer_forward_backward_no_pipelining(
                     if fsdp is not None
                     else contextlib.nullcontext()
                 )
-                values = []
                 with scope:
-                    for mb, (plan, value) in enumerate(zip(plans, replay_inputs[-1], strict=True)):
-                        with replay_layers[index][mb](grad_enabled=False):
-                            values.append(plan.forward_layer(index, value))
-                replay_inputs.append(tuple(values))
-                del values, value
+                    if graph_level == 2:
+                        replay_inputs.append(graph_forward(index, replay_inputs[-1], reconstruct=True))
+                    else:
+                        values = []
+                        for mb, (plan, value) in enumerate(zip(plans, replay_inputs[-1], strict=True)):
+                            with replay_layers[index][mb](grad_enabled=False):
+                                values.append(plan.forward_layer(index, value))
+                        replay_inputs.append(tuple(values))
+                        del values, value
             del boundaries
             for index in reversed(range(begin, end)):
                 stage = f"transformer.{index}"
@@ -1475,6 +1494,11 @@ def layer_by_layer_forward_backward_no_pipelining(
                 values = replay_inputs.pop()
                 if activation_offload is not None and captured_activations is None:
                     grad_outputs = activation_offload.prefetch_gradients(grad_outputs)
+                if graph_level == 2:
+                    with scope, backward_stage(stage):
+                        grad_outputs = graph_backward(index, values, grad_outputs)
+                    del values
+                    continue
                 inputs, take_gradients = stage_inputs(values)
                 del values
                 outputs = [None] * len(inputs)
@@ -1497,7 +1521,8 @@ def layer_by_layer_forward_backward_no_pipelining(
             nvme_backend=activation_nvme_backend,
             model=model,
             policy=activation_policy,
-            async_nvme=graph_level in (2, 3),
+            async_nvme=graph_level in (2, 3) or prefetch_nvme_groups,
+            nvme_pending_writes=max(2, num_microbatches) if prefetch_nvme_groups else 2,
             copy_scheduler=getattr(fsdp.param_and_grad_buffer, "copy_scheduler", None)
             if fsdp is not None else None,
         )

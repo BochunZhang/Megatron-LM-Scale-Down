@@ -2963,8 +2963,21 @@ class ParamAndGradBuffer:
 
             # CPU offloading only applies to FSDP unit modules. Model weights are only
             # offloaded when the main weight buffer holds the optimizer copy of the weights.
-            # In the layer-by-layer schedule, decoder layer 0 is the first FSDP unit.
-            gpu_update = layer_by_layer_cpu_optimizer and group.fsdp_unit_id == 0
+            # Decoder units are numbered in forward order. The prefix finishes backward last.
+            gpu_update = (
+                layer_by_layer_cpu_optimizer
+                and group.fsdp_unit_id is not None
+                and group.fsdp_unit_id < self.ddp_config.fsdp_layer_by_layer_gpu_optimizer_layers
+            )
+            if (
+                layer_by_layer_cpu_optimizer
+                and self.ddp_config.fsdp_layer_by_layer_gpu_optimizer_embedding
+                and group.fsdp_unit_id is None
+            ):
+                embedding = ["embedding" in self.param_to_name[p].split(".") for p in group.params]
+                if any(embedding) and not all(embedding):
+                    raise ValueError("GPU optimizer placement requires a dedicated embedding bucket.")
+                gpu_update = all(embedding)
             online_cast = (
                 online_weight_cast
                 and param_dtype == torch.bfloat16

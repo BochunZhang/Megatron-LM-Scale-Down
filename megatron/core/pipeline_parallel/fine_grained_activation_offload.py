@@ -901,6 +901,7 @@ class _ActivationAIO:
         self._label = {"deepspeed": "DeepSpeed", "native": "native", "rdma": "RDMA"}[backend]
         self._region = None
         self._release_region = None
+        self._native_queue = None
         self._directory = None
         self._filename = ""
         if backend != "rdma":
@@ -937,6 +938,7 @@ class _ActivationAIO:
             )
 
             queue = NativeStorageQueue.for_device(root.stat().st_dev)
+            self._native_queue = queue
             self._reader = _NativeActivationAIOHandle(queue)
             self._writer = _NativeActivationAIOHandle(queue)
         self._capacity = 0
@@ -1006,6 +1008,21 @@ class _ActivationAIO:
                 raise RuntimeError(f"{self._label} AIO could not submit a read for {key}")
             self._pending_read = key
 
+    def prefetch_native_read(self, saved: _NVMeActivation, buffer: torch.Tensor) -> Future[None]:
+        """Submit an independently owned read after its write future has completed."""
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.storage_queue import StoragePriority
+
+        if self._native_queue is None:
+            raise ValueError("Checkpoint group read-ahead requires native NVMe.")
+        with torch.cuda.nvtx.range(f"activation native AIO prefetch group {saved.key}"):
+            return self._native_queue.transfer(
+                memoryview(buffer.numpy()),
+                self._filename,
+                write=False,
+                offset=saved.offset,
+                priority=StoragePriority.ACTIVATION_READ,
+            )
+
     def drain(self) -> None:
         try:
             self.wait_write()
@@ -1018,6 +1035,7 @@ class _ActivationAIO:
             self.drain()
         finally:
             self._reader = self._writer = None
+            self._native_queue = None
             if self._release_region is not None:
                 self._release_region()
             if self._directory is not None:
@@ -1042,6 +1060,7 @@ class _LayerByLayerNVMeActivations:
         self._buffer_alignment = NVMeOffload.buffer_alignment
         self._slots: dict[str, torch.Tensor] = {}
         self._prefetched: tuple[str, torch.Tensor] | None = None
+        self._group_reads: dict[str, tuple[torch.Tensor, Future[None]]] = {}
         self._writer_pool: ThreadPoolExecutor | None = None
         self._queued_writes: deque[Future[_NVMeActivation]] = deque()
         self._reloads: dict[int, Any] = {}
@@ -1066,7 +1085,7 @@ class _LayerByLayerNVMeActivations:
         self,
         size: int,
         *,
-        direction: Literal["forward", "backward", "prefetch"],
+        direction: str,
         allow_resize: bool = True,
     ) -> torch.Tensor:
         alignment = self._buffer_alignment
@@ -1107,11 +1126,13 @@ class _LayerByLayerNVMeActivations:
         offset = self.swap.submit_write(key, staging)
         return _NVMeActivation(key, source_device or tensor.device, tensor.shape, tensor.dtype, offset)
 
-    def queue_write(self, tag: tuple[int, int, int], saved: "_HostActivation") -> Future[_NVMeActivation]:
-        """Write a completed D2H on a worker with at most two queued checkpoints."""
+    def queue_write(
+        self, tag: tuple[int, int, int], saved: "_HostActivation", *, max_pending: int = 2
+    ) -> Future[_NVMeActivation]:
+        """Write a completed D2H on a worker with bounded checkpoint staging."""
         if self._writer_pool is None:
             self._writer_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="activation-swap")
-        if len(self._queued_writes) == 2:
+        if len(self._queued_writes) >= max_pending:
             self._queued_writes.popleft().result()
 
         def write():
@@ -1123,6 +1144,26 @@ class _LayerByLayerNVMeActivations:
         request = self._writer_pool.submit(write)
         self._queued_writes.append(request)
         return request
+
+    def prefetch_group(self, stage: dict[int, OffloadTensorGroup]) -> None:
+        """Stage one group of checkpoint inputs while the previous group runs."""
+        if self._group_reads:
+            raise RuntimeError("NVMe checkpoint read-ahead already has an unconsumed group.")
+        slots = (
+            saved
+            for microbatch in sorted(stage, reverse=True)
+            for saved in stage[microbatch]._tensors.values()
+        )
+        for index, saved in enumerate(slots):
+            if isinstance(saved, Future):
+                if not saved.done():
+                    continue
+                saved = saved.result()
+            if self.swap.pending_write == saved.key:
+                continue
+            size = saved.shape.numel() * saved.dtype.itemsize
+            buffer = self._stage(size, direction=f"group:{index}")
+            self._group_reads[saved.key] = (buffer, self.swap.prefetch_native_read(saved, buffer))
 
     def prefetch(self, stage: dict[int, OffloadTensorGroup]) -> None:
         """Read ahead by one saved activation during layer backward."""
@@ -1136,7 +1177,7 @@ class _LayerByLayerNVMeActivations:
                     if not saved.done():
                         return
                     saved = saved.result()
-                if self.swap.pending_write != saved.key:
+                if self.swap.pending_write != saved.key and saved.key not in self._group_reads:
                     size = saved.shape.numel() * saved.dtype.itemsize
                     buffer = self._stage(size, direction="prefetch")
                     self.swap.submit_read(saved, buffer)
@@ -1148,13 +1189,18 @@ class _LayerByLayerNVMeActivations:
         if isinstance(saved, Future):
             saved = saved.result()
         size = saved.shape.numel() * saved.dtype.itemsize
-        self.swap.wait_read()
-        if self._prefetched is not None and self._prefetched[0] == saved.key:
+        group_read = self._group_reads.pop(saved.key, None)
+        if group_read is not None:
+            staging, request = group_read
+            request.result()
+        elif self._prefetched is not None and self._prefetched[0] == saved.key:
+            self.swap.wait_read()
             _, staging = self._prefetched
             self._prefetched = None
         else:
             # Autograd may ask for a different microbatch. Keep the ready
             # prefetch in its own slot while serving that demand read.
+            self.swap.wait_read()
             staging = self._stage(size, direction="backward")
             self.swap.submit_read(saved, staging)
             self.swap.wait_read()
@@ -1189,9 +1235,13 @@ class _LayerByLayerNVMeActivations:
 
     def _drain_copies(self) -> None:
         failure = None
-        while self._queued_writes:
+        requests = list(self._queued_writes)
+        requests.extend(request for _, request in self._group_reads.values())
+        self._queued_writes.clear()
+        self._group_reads.clear()
+        for request in requests:
             try:
-                self._queued_writes.popleft().result()
+                request.result()
             except Exception as error:
                 if failure is None:
                     failure = error
@@ -1367,6 +1417,7 @@ class LayerByLayerActivationOffload:
         policy: Literal["lazy", "greedy"] = "lazy",
         copy_scheduler: Any = None,
         async_nvme: bool = False,
+        nvme_pending_writes: int = 2,
     ) -> None:
         self._nvme = (
             _LayerByLayerNVMeActivations.for_step(nvme_path, backend=nvme_backend, model=model)
@@ -1377,6 +1428,7 @@ class LayerByLayerActivationOffload:
         self._greedy = policy == "greedy"
         self._copy_scheduler = copy_scheduler
         self._async_nvme = async_nvme and self._nvme is not None
+        self._nvme_pending_writes = nvme_pending_writes
         if self._nvme is None or self._greedy or copy_scheduler is not None or self._async_nvme:
             manager = PipelineOffloadManager.get_instance()
             self.d2h_stream = manager.d2h_stream
@@ -1544,7 +1596,7 @@ class LayerByLayerActivationOffload:
             elif self._async_nvme:
                 if not isinstance(saved, _HostActivation):
                     saved = self._offload_to_host(saved, group._name)
-                saved = self._nvme.queue_write(tag, saved)
+                saved = self._nvme.queue_write(tag, saved, max_pending=self._nvme_pending_writes)
             elif isinstance(saved, _HostActivation):
                 saved.ready.synchronize()
                 saved = self._nvme.offload(tag, saved.tensor, source_device=saved.device)
@@ -1591,6 +1643,11 @@ class LayerByLayerActivationOffload:
             self._reload_events.clear()
             self._reuse_loaded = False
             self._active_group = None
+
+    def prefetch_nvme_group(self, group_id: int) -> None:
+        """Queue the next decoder boundary group on the native storage worker."""
+        assert self._nvme is not None
+        self._nvme.prefetch_group(self._groups[group_id])
 
     def _schedule_host_reload(self, source: _HostActivation, label: str) -> _DeviceActivation:
         device, host, d2h_ready = source
