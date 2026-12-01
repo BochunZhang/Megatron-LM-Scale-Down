@@ -3,6 +3,7 @@
 # Copyright (c) 2025 DeepSeek
 # Licensed under the MIT License - https://github.com/deepseek-ai/DeepEP/blob/main/LICENSE
 
+from inspect import signature
 from typing import Optional
 
 from megatron.core.utils import internal_api
@@ -622,6 +623,8 @@ def ensure_nccl_ep_bootstrapped(
     hidden_dim,
     num_sms=0,
     zero_copy=False,
+    *,
+    num_topk: int,
 ):
     """Initialize the process-wide NCCL EP context once. Idempotent.
 
@@ -638,6 +641,7 @@ def ensure_nccl_ep_bootstrapped(
         recv_capacity_per_rank (int): Per-rank receive-buffer capacity in tokens. Must be
             ``>= max_tokens_per_rank``; runtime overflow hard-traps (no soft drop).
         hidden_dim (int): Token hidden size.
+        num_topk (int): Top-k over the dispatch group, including any expert TP replication.
         num_sms (int): SM cap passed to TE as ``max_num_sms`` (0 lets TE/NCCL choose).
     """
     if not HAVE_TE_EP:
@@ -647,6 +651,10 @@ def ensure_nccl_ep_bootstrapped(
         )
     if te_ep._BOOTSTRAPPED:  # reuse TE's own one-time guard; no parallel state to drift
         return
+    # Newer TE versions take the dispatch top-k explicitly to size the EP group.
+    bootstrap_kwargs = {}
+    if "num_topk" in signature(te_ep.ep_bootstrap).parameters:
+        bootstrap_kwargs["num_topk"] = num_topk
     te_ep.ep_bootstrap(
         ep_group,
         num_experts=num_experts,
@@ -655,6 +663,7 @@ def ensure_nccl_ep_bootstrapped(
         hidden_dim=hidden_dim,
         max_num_sms=num_sms,
         zero_copy=zero_copy,
+        **bootstrap_kwargs,
     )
 
 
