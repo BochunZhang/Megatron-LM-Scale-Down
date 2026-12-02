@@ -128,8 +128,8 @@ class FullyShardedDataParallel(_BaseDataParallel):
         self.num_moe_experts = getattr(config, "num_moe_experts", None)
 
         self.ddp_config = ddp_config
-        if ddp_config.fsdp_layer_by_layer_copy_priority_backend != "cpu":
-            raise ValueError("Select the GPU priority Megatron-LM branch for GPU DMA arbitration.")
+        if ddp_config.fsdp_layer_by_layer_copy_priority_backend not in ("cpu", "gpu"):
+            raise ValueError("The layer-by-layer DMA priority backend must be cpu or gpu.")
         if ddp_config.fsdp_layer_by_layer_copy_chunk_bytes < 0:
             raise ValueError("FSDP copy chunk size cannot be negative.")
         if ddp_config.fsdp_layer_by_layer_weight_cast == "online" and (
@@ -309,7 +309,14 @@ class FullyShardedDataParallel(_BaseDataParallel):
         if config.layer_by_layer_schedule and ddp_config.fsdp_layer_by_layer_copy_chunk_bytes:
             if config.cuda_graph_impl != "none" or ddp_config.megatron_fsdp_cuda_graph_mode:
                 raise ValueError("Layer-by-layer priority copies require eager CUDA execution.")
-            self.param_and_grad_buffer.copy_scheduler = PriorityCopyScheduler(
+            scheduler = PriorityCopyScheduler
+            if ddp_config.fsdp_layer_by_layer_copy_priority_backend == "gpu":
+                from megatron.core.distributed.fsdp.src.megatron_fsdp.gpu_priority_copy import (
+                    GpuPriorityCopyScheduler,
+                )
+
+                scheduler = GpuPriorityCopyScheduler
+            self.param_and_grad_buffer.copy_scheduler = scheduler(
                 self.device, ddp_config.fsdp_layer_by_layer_copy_chunk_bytes
             )
         self.no_sync = self.module.no_sync

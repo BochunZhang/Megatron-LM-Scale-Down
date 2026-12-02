@@ -276,10 +276,13 @@ class PriorityCopyScheduler:
                 raise RuntimeError("The priority CUDA copy scheduler has already closed.")
             direction = self._directions.get(src.is_cuda)
             if direction is None:
-                direction = _CopyDirection(self._device, self._chunk_bytes)
+                direction = self._make_direction()
                 self._directions[src.is_cuda] = direction
             direction.submit(copy)
         return copy.completion
+
+    def _make_direction(self):
+        return _CopyDirection(self._device, self._chunk_bytes)
 
     def close(self) -> None:
         """Finish pending copies and stop the workers."""

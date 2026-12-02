@@ -212,7 +212,7 @@ class DistributedDataParallelConfig:
     fsdp_layer_by_layer_copy_chunk_bytes: int = 4 * 1024**2
     """Maximum bytes in one priority DMA command in layer-major training. Zero disables it."""
 
-    fsdp_layer_by_layer_copy_priority_backend: str = "cpu"
+    fsdp_layer_by_layer_copy_priority_backend: str = "gpu"
     """Priority arbiter for chunked layer-by-layer activation and weight DMA."""
 
     fsdp_layer_by_layer_weight_cast: str = "offline"
