@@ -44,8 +44,9 @@ def _grant_chunks(flags, chunks, num_priorities: tl.constexpr):
         # StreamWriteValue32 follows the actual DMA, so the next grant cannot
         # overtake a chunk already given to the copy engine.
         done = flags + 2 * num_priorities + priority
-        while _load_signal(done) < seq:
-            continue
+        completed = _load_signal(done)
+        while completed < seq:
+            completed = _load_signal(done)
 
 
 class _StreamMemoryOps:
