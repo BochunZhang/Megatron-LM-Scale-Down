@@ -5521,6 +5521,8 @@ class AllGatherPipeline:
         async_param_gather: bool = True,
         outer_fsdp_group_param_gather: bool = False,
         bwd: bool = False,
+        *,
+        deferred_prefetch: list[int] | None = None,
     ):
         """All-gather the params. If prefetch is enabled, prefetch next buckets
         in the order of `prefetch_order`.
@@ -5537,6 +5539,9 @@ class AllGatherPipeline:
             bwd (bool, optional):
                 Whether to all-gather column-wise parameters instead of row-wise parameters
                 for the backward pass for formats that require a transpose buffer like MXFP8.
+            deferred_prefetch (list[int], optional):
+                Collect CPU weight buckets whose gathers will be launched after layer compute
+                is submitted. Their H2D copies are submitted here.
         """
         if len(params) == 0:
             return
@@ -5673,14 +5678,27 @@ class AllGatherPipeline:
             for bucket_id in ag_buckets:
                 if bucket_id in requested_buckets:
                     self._prefetch_weight_reload(bucket_id, bwd, demand=True)
-            # Publish successor reloads before awaiting the current layer.
-            # Defer their all-gather until the layer is requested.
+            # Submit successor copies before awaiting the current layer's weights.
             reload_buckets = {
                 bucket_id
                 for bucket_id in ag_buckets
                 if bucket_id not in requested_buckets
                 and self._prefetch_weight_reload(bucket_id, bwd)
             }
+            if (
+                deferred_prefetch is not None
+                and self.ag_stream is not None
+                and async_param_gather
+                and not outer_fsdp_group_param_gather
+                and not nvme_weights_only
+            ):
+                deferred_prefetch.extend(
+                    bucket_id
+                    for bucket_id in sorted(reload_buckets)
+                    if parameter_groups[bucket_id].fsdp_unit_id is not None
+                    and self.get_fsdp_buffer(bucket_id, bwd).is_data_distributed
+                    and self._weight_reload_source(bucket_id, bwd).nvme is None
+                )
             ag_buckets = [bucket_id for bucket_id in ag_buckets if bucket_id not in reload_buckets]
 
         nvme_read_ahead_buckets = []
@@ -5801,6 +5819,17 @@ class AllGatherPipeline:
         if not async_param_gather:
             for bucket_id in ag_buckets:
                 self.wait_bucket_ready(bucket_id, bwd)
+
+    def finish_layer_prefetch(
+        self, buckets: list[int], *, bwd: bool, slot_ready: torch.cuda.Event
+    ) -> None:
+        """Gather staged weights on the dedicated communication stream."""
+        assert self.ag_stream is not None
+        with torch.cuda.stream(self.ag_stream):
+            self.ag_stream.wait_event(slot_ready)
+            for bucket_id in buckets:
+                with nvtx_range(lambda: self.all_gather_nvtx_label([bucket_id], set(), bwd)):
+                    self.async_bucket_gather(bucket_id, bwd)
 
     def wait_bucket_ready(self, bucket_id, bwd, empty_ok=False):
         """Wait for the bucket to be ready."""

@@ -272,6 +272,9 @@ class DistributedDataParallelConfig:
     fsdp_layer_by_layer_copy_chunk_bytes: int = 4 * 1024**2
     """Maximum bytes in one priority DMA command in layer-major training. Zero disables it."""
 
+    fsdp_layer_by_layer_copy_priority_backend: str = "cpu"
+    """Priority arbiter for chunked layer-by-layer activation and weight DMA."""
+
     fsdp_layer_by_layer_weight_cast: str = "offline"
     """Cast the FP32 master shard to BF16 after an optimizer update (offline), or on
     the GPU immediately before the BF16 all-gather (online)."""

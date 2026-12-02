@@ -15,6 +15,7 @@
 import functools
 import importlib
 import logging
+from concurrent.futures import Executor
 from contextlib import contextmanager
 from enum import Enum, auto
 from functools import partial
@@ -627,6 +628,8 @@ class MegatronFSDP(torch.nn.Module):
         prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
         wait_bucket_ready=True,
         bwd=False,
+        *,
+        deferred_prefetch: list[int] | None = None,
     ):
         """
         All-gather parameters across the data parallel group and wait for
@@ -654,6 +657,7 @@ class MegatronFSDP(torch.nn.Module):
                 and (self.microbatch_count == 0 or self.model_auto_sync)
             ),
             bwd=bwd,
+            deferred_prefetch=deferred_prefetch,
         )
         if wait_bucket_ready:
             for param in params:
@@ -958,7 +962,9 @@ class MegatronFSDP(torch.nn.Module):
                 self._params_require_handle_grad.discard(param)
 
         @torch.compiler.disable
-        def _pre_forward_param_unshard(module: nn.Module, *unused):
+        def _pre_forward_param_unshard(
+            module: nn.Module, *unused, deferred_prefetch: list[int] | None = None
+        ):
             if self._active_layer_by_layer_unit is module:
                 return None
             # Unshard the parameters before the forward pass.
@@ -977,6 +983,7 @@ class MegatronFSDP(torch.nn.Module):
                 params=param_list,
                 prefetch=fsdp_forward_prefetch,
                 prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
+                deferred_prefetch=deferred_prefetch,
             )
             return None
 
@@ -1109,7 +1116,9 @@ class MegatronFSDP(torch.nn.Module):
                 self.finish_grad_sync()
 
         @torch.compiler.disable
-        def _pre_backward_param_unshard(module: nn.Module, *unused):
+        def _pre_backward_param_unshard(
+            module: nn.Module, *unused, deferred_prefetch: list[int] | None = None
+        ):
             """
             Sub-module pre-backward hook to all-gather the module parameters
             before the backward pass.
@@ -1122,7 +1131,10 @@ class MegatronFSDP(torch.nn.Module):
 
             # All-gather / unshard the module parameters before the backward pass.
             self.all_gather_and_wait_parameters_ready(
-                param_list, prefetch_order=PrefetchOrder.BACKWARD_PASS_ORDER, bwd=True
+                param_list,
+                prefetch_order=PrefetchOrder.BACKWARD_PASS_ORDER,
+                bwd=True,
+                deferred_prefetch=deferred_prefetch,
             )
 
         self._root_pre_backward_hook_issued = False
@@ -1277,7 +1289,13 @@ class MegatronFSDP(torch.nn.Module):
         self.submit_layer_by_layer_gradients = submit_layer_by_layer_gradients
 
         @contextmanager
-        def layer_by_layer_unit(module: nn.Module, *, backward: bool):
+        def layer_by_layer_unit(
+            module: nn.Module,
+            *,
+            backward: bool,
+            gather_prefetched_weights: bool = True,
+            prefetch_executor: Executor | None = None,
+        ):
             """Hold one FSDP unit through a layer-major phase for all microbatches."""
             if (
                 self.data_parallel_sharding_strategy != "optim_grads_params"
@@ -1288,14 +1306,38 @@ class MegatronFSDP(torch.nn.Module):
             ):
                 raise ValueError("Layer-by-layer scheduling requires a whole-layer FSDP3 unit.")
             assert self._active_layer_by_layer_unit is None
+            deferred_prefetch: list[int] = []
+            prefetch = deferred_prefetch if gather_prefetched_weights else None
             if backward:
-                _pre_backward_param_unshard(module)
+                _pre_backward_param_unshard(module, deferred_prefetch=prefetch)
             else:
-                _pre_forward_param_unshard(module)
+                _pre_forward_param_unshard(module, deferred_prefetch=prefetch)
+
+            # Fence older reads of the successor's reused slot before submitting
+            # this layer's kernels to the compute stream.
+            slot_ready = torch.cuda.current_stream().record_event() if deferred_prefetch else None
 
             self._active_layer_by_layer_unit = module
             try:
-                yield
+                submission = None
+                if slot_ready is not None and prefetch_executor is not None:
+                    submission = prefetch_executor.submit(
+                        self.all_gather_pipeline.finish_layer_prefetch,
+                        deferred_prefetch,
+                        bwd=backward,
+                        slot_ready=slot_ready,
+                    )
+                try:
+                    yield
+                finally:
+                    if submission is not None:
+                        # Join host submission before releasing slots or issuing RS.
+                        # CUDA stream dependencies order the GPU completion.
+                        submission.result()
+                if slot_ready is not None and submission is None:
+                    self.all_gather_pipeline.finish_layer_prefetch(
+                        deferred_prefetch, bwd=backward, slot_ready=slot_ready
+                    )
                 if backward:
                     _reduce_completed_stage_gradients(module.parameters())
             finally:

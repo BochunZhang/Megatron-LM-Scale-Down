@@ -110,8 +110,11 @@ def _forward_step(data_iterator, model, *, return_schedule_plan=False):
     return plan.postprocess(hidden_states), loss_func
 
 
-@pytest.mark.parametrize(("level", "group_size"), [(1, 1), (2, 1), (2, 2), (3, 1)])
-def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, monkeypatch):
+@pytest.mark.parametrize(
+    ("level", "group_size", "stable_replay"),
+    [(1, 1, False), (2, 1, False), (2, 2, False), (3, 1, False), (2, 2, True)],
+)
+def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, stable_replay, monkeypatch):
     class DecoderLayer(nn.Linear):
         def forward(self, hidden_states, **kwargs):
             return super().forward(hidden_states).tanh(), None
@@ -122,6 +125,9 @@ def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, monk
         def forward_layer(self, index, hidden_states, *, checkpoint_part=None):
             return self.layer_module(index)(hidden_states)[0]
 
+        def output_parameters(self):
+            return self.model.head.parameters()
+
     class CpuWarmup(schedules.LayerByLayerCudaGraphs):
         def __init__(self, *, level, warmup_steps, nvme):
             self.level = level
@@ -130,12 +136,24 @@ def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, monk
             self.activation_store = None
             self._gradients = {}
             self.stage_keys = []
+            self._stages = {}
+            if stable_replay:
+                self.steps = warmup_steps + 1
+                self._stages.update(
+                    {
+                        ("forward", 1, (0, 1, 2)): None,
+                        ("forward", 2, (0, 1, 2)): None,
+                        ("backward", 1, (2, 1, 0)): None,
+                    }
+                )
 
         def run_iteration(self, data_iterator, make_plans, run, **kwargs):
             return run(make_plans(data_iterator))
 
         def run_stage(self, key, inputs, params, operation):
             self.stage_keys.append(key)
+            if stable_replay:
+                return operation(inputs)
             return super().run_stage(key, inputs, params, operation)
 
     def forward_step(iterator, model, *, return_schedule_plan):
@@ -153,51 +171,86 @@ def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, monk
         for param, gradient in zip(params, gradients, strict=True):
             param.grad = gradient.clone()
 
+    backward_prefetch = []
+    threaded_prefetch = []
+
+    def layer_scope(module, *, backward, gather_prefetched_weights=True, prefetch_executor=None):
+        if prefetch_executor is not None:
+            threaded_prefetch.append((module, backward))
+        if backward:
+            backward_prefetch.append((module, gather_prefetched_weights))
+        return nullcontext()
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(schedules, "LayerByLayerCudaGraphs", CpuWarmup)
     fsdp = SimpleNamespace(
-        layer_by_layer_cpu_optimizer=False,
+        layer_by_layer_cpu_optimizer=stable_replay,
         cpu_offload_grad=False,
         cpu_offload_optimizer=False,
         ddp_config=SimpleNamespace(
-            fsdp_layer_by_layer_overlap_cpu_optimizer=False, megatron_fsdp_cuda_graph_mode=level == 1
+            fsdp_layer_by_layer_overlap_cpu_optimizer=False,
+            megatron_fsdp_cuda_graph_mode=level == 1,
         ),
         param_and_grad_buffer=SimpleNamespace(
-            weight_alloc=SimpleNamespace(_assign_cuda_graph_slots=lambda: None), copy_scheduler=None
+            weight_alloc=SimpleNamespace(_assign_cuda_graph_slots=lambda: None),
+            copy_scheduler=object() if stable_replay else None,
         ),
         _replace_param_with_raw_if_needed=lambda: None,
-        layer_by_layer_unit=lambda *args, **kwargs: nullcontext(),
+        layer_by_layer_unit=layer_scope,
         layer_by_layer_replay_unit=lambda *args, **kwargs: nullcontext(),
         pre_backward=lambda: None,
         post_backward=lambda: None,
         submit_layer_by_layer_gradients=submit_gradients,
+        reduce_completed_stage_gradients=lambda *_: None,
     )
     monkeypatch.setattr(schedules, "find_megatron_fsdp", lambda model: fsdp)
 
+    num_layers = 3 if group_size == 2 else 2
     model = _Model(
         TransformerConfig(
-            num_layers=2, hidden_size=4, num_attention_heads=1, hidden_dropout=0, attention_dropout=0
+            num_layers=num_layers,
+            hidden_size=4,
+            num_attention_heads=1,
+            hidden_dropout=0,
+            attention_dropout=0,
         )
     )
-    model.layers = nn.ModuleList(DecoderLayer(4, 4) for _ in model.layers)
+    model.layers = nn.ModuleList(DecoderLayer(4, 4) for _ in range(num_layers))
     reference = deepcopy(model)
     model.config.layer_by_layer_cuda_graph_level = level
     model.config.layer_by_layer_recompute_group_size = group_size
     batches = tuple(torch.tensor(tokens) for tokens in ((1, 2), (3, 4), (5, 6)))
     group = SimpleNamespace(size=lambda: 1)
-    pg_collection = SimpleNamespace(pp=group, cp=group, dp=group)
+    pg_collection = SimpleNamespace(pp=group, cp=group, dp=group, tp=group)
     actual_losses = layer_by_layer_forward_backward_no_pipelining(
         forward_step_func=forward_step, data_iterator=iter(enumerate(batches)), model=model,
         num_microbatches=len(batches), seq_length=2, micro_batch_size=1, pg_collection=pg_collection,
     )
     if group_size == 2:
-        assert [(phase, layer) for phase, layer, _ in model._layer_by_layer_cuda_graphs.stage_keys] == [
+        assert [
+            (phase, layer) for phase, layer, _ in model._layer_by_layer_cuda_graphs.stage_keys
+        ] == [
             ("forward", 0),
             ("forward", 1),
+            ("forward", 2),
+            ("backward", 2),
             ("reconstruct", 0),
             ("backward", 1),
             ("backward", 0),
         ]
+        assert backward_prefetch == [
+            (model.layers[2], False),
+            (model.layers[1], True),
+            (model.layers[0], False),
+        ]
+    if stable_replay:
+        assert threaded_prefetch == [
+            (model.layers[1], False),
+            (model.layers[2], False),
+            (model.layers[1], True),
+        ]
+    else:
+        assert threaded_prefetch == []
     expected_losses = []
     for mb, tokens in enumerate(batches):
         plan, loss_func = forward_step(iter(((mb, tokens),)), reference, return_schedule_plan=True)
@@ -416,7 +469,7 @@ def test_layer_by_layer_selective_reads_live_fsdp_weight_views(monkeypatch):
             pass
 
         @contextmanager
-        def layer_by_layer_unit(self, unit, *, backward):
+        def layer_by_layer_unit(self, unit, *, backward, **_):
             if backward:
                 for param in unit.parameters():
                     param.data = current_weights[param].clone()

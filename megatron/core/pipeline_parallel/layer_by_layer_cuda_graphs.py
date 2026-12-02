@@ -213,6 +213,10 @@ class LayerByLayerCudaGraphs:
                 ) from self.host_nodes.error
         return self._result
 
+    def has_stage(self, key: tuple) -> bool:
+        """Return whether a stage can replay without a new capture."""
+        return key in self._stages
+
     def run_stage(self, key: tuple, inputs: tuple, params, operation) -> tuple[torch.Tensor, ...]:
         """Run a layer or microbatch phase and return independently owned outputs."""
         if self.steps < self.warmup_steps:

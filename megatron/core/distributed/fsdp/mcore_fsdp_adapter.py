@@ -128,6 +128,8 @@ class FullyShardedDataParallel(_BaseDataParallel):
         self.num_moe_experts = getattr(config, "num_moe_experts", None)
 
         self.ddp_config = ddp_config
+        if ddp_config.fsdp_layer_by_layer_copy_priority_backend != "cpu":
+            raise ValueError("Select the GPU priority Megatron-LM branch for GPU DMA arbitration.")
         if ddp_config.fsdp_layer_by_layer_copy_chunk_bytes < 0:
             raise ValueError("FSDP copy chunk size cannot be negative.")
         if ddp_config.fsdp_layer_by_layer_weight_cast == "online" and (

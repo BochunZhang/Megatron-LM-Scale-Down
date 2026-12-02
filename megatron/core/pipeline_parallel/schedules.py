@@ -2,6 +2,7 @@
 
 import contextlib
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Callable, Dict, Iterator, List, Optional, Union
 
@@ -1067,6 +1068,20 @@ def layer_by_layer_forward_backward_no_pipelining(
                 num_microbatches=num_microbatches, dp_group=pg_collection.dp,
             )
 
+    def layer_weight_scope(layer, index, *, backward: bool, gather_prefetched_weights=True):
+        executor = None
+        if prefetch_executor is not None and gather_prefetched_weights:
+            phase = "backward" if backward else "forward"
+            (microbatches,) = graphs.microbatch_groups(num_microbatches, backward=backward)
+            if graphs.has_stage((phase, index, microbatches)):
+                executor = prefetch_executor
+        return fsdp.layer_by_layer_unit(
+            layer,
+            backward=backward,
+            gather_prefetched_weights=gather_prefetched_weights,
+            prefetch_executor=executor,
+        )
+
     def activation_checkpoint(group_id: int, name: str, *, microbatch: int):
         if activation_offload is not None:
             return activation_offload.checkpoint(group_id, name, microbatch=microbatch)
@@ -1454,7 +1469,7 @@ def layer_by_layer_forward_backward_no_pipelining(
                     boundaries = group_boundaries.pop(begin)
                     if activation_offload is not None:
                         grad_outputs = activation_offload.prefetch_gradients(grad_outputs)
-                    with fsdp.layer_by_layer_unit(plans[0].layer_module(begin), backward=True):
+                    with layer_weight_scope(plans[0].layer_module(begin), begin, backward=True):
                         with backward_stage(stage):
                             grad_outputs = graph_backward(begin, boundaries, grad_outputs)
                 continue
@@ -1486,8 +1501,14 @@ def layer_by_layer_forward_backward_no_pipelining(
             del boundaries
             for index in reversed(range(begin, end)):
                 stage = f"transformer.{index}"
+                # At the group boundary, reconstruction starts with a different layer.
                 scope = (
-                    fsdp.layer_by_layer_unit(plans[0].layer_module(index), backward=True)
+                    layer_weight_scope(
+                        plans[0].layer_module(index),
+                        index,
+                        backward=True,
+                        gather_prefetched_weights=index > begin,
+                    )
                     if fsdp is not None
                     else contextlib.nullcontext()
                 )
@@ -1534,7 +1555,22 @@ def layer_by_layer_forward_backward_no_pipelining(
         if activation_offload is not None and captured_activations is None
         else contextlib.nullcontext()
     )
-    with offload_lifetime:
+    with offload_lifetime, contextlib.ExitStack() as stack:
+        prefetch_executor = None
+        if (
+            graph_level == 2
+            and graphs.steps > graphs.warmup_steps
+            and fsdp.layer_by_layer_cpu_optimizer
+            and fsdp.param_and_grad_buffer.copy_scheduler is not None
+            and pg_collection.tp is not None
+            and pg_collection.tp.size() == 1
+        ):
+            # A dense TP=1 replay submits no collective inside the layer body.
+            # The layer scope joins this worker before subsequent collectives.
+            prefetch_executor = stack.enter_context(
+                ThreadPoolExecutor(max_workers=1, thread_name_prefix="fsdp-ag")
+            )
+
         # The layer still has one grouped backward, so AccumulateGrad sees the
         # sum over microbatches. Non-reentrant checkpoints allow that backward to
         # restore each offloaded input and recompute its microbatch on demand.
@@ -1561,7 +1597,7 @@ def layer_by_layer_forward_backward_no_pipelining(
                 stages.append((layer_index, unit, input_gradients, backward_roots(hidden_states)))
             unit = plans[0].layer_module(layer_index) if fsdp is not None else None
             weight_scope = (
-                fsdp.layer_by_layer_unit(unit, backward=False)
+                layer_weight_scope(unit, layer_index, backward=False)
                 if fsdp is not None
                 else contextlib.nullcontext()
             )
