@@ -1064,6 +1064,9 @@ class _LayerByLayerNVMeActivations:
         self._writer_pool: ThreadPoolExecutor | None = None
         self._queued_writes: deque[Future[_NVMeActivation]] = deque()
         self._reloads: dict[int, Any] = {}
+        self._group_write_pending: list[Any] = [None, None]
+        self._next_group_write = 0
+        self._next_group_read = 0
 
     @classmethod
     def for_step(
@@ -1076,6 +1079,21 @@ class _LayerByLayerNVMeActivations:
                 return swap
             swap.close()
         return cls(root, backend=backend)
+
+    def reload_group_input(
+        self, saved: Future[_NVMeActivation], copy_to_device
+    ) -> "_DeviceActivation":
+        """Read the boundary into one of two pinned slots, then queue H2D."""
+        saved = saved.result()
+        size = saved.shape.numel() * saved.dtype.itemsize
+        index = self._next_group_read
+        self._next_group_read = 1 - index
+        staging = self._stage(size, direction=f"group-read:{index}")
+        self.swap.prefetch_native_read(saved, staging).result()
+        host = staging[:size].view(saved.dtype).view(saved.shape)
+        loaded = copy_to_device(_HostActivation(saved.device, host, None))
+        self._reloads[staging.data_ptr()] = loaded.ready
+        return loaded
 
     def _aligned_size(self, size: int) -> int:
         alignment = self._io_alignment
@@ -1126,8 +1144,29 @@ class _LayerByLayerNVMeActivations:
         offset = self.swap.submit_write(key, staging)
         return _NVMeActivation(key, source_device or tensor.device, tensor.shape, tensor.dtype, offset)
 
+    def queue_group_write(
+        self, tag: tuple[int, int, int], tensor: torch.Tensor, copy_to_host, *, max_pending: int
+    ) -> Future[_NVMeActivation]:
+        """Stage a group checkpoint in two bounded D2H/write slots."""
+        index = self._next_group_write
+        self._next_group_write = 1 - index
+        size = tensor.shape.numel() * tensor.dtype.itemsize
+        storage = self._stage(size, direction=f"group-write:{index}")
+        host = storage[:size].view(tensor.dtype).view(tensor.shape)
+        pending = self._group_write_pending[index]
+        saved = copy_to_host(host, (pending,) if pending is not None else ())
+        self._group_write_pending[index] = saved.ready
+        write = self.queue_write(tag, saved, max_pending=max_pending, storage=storage)
+        self._group_write_pending[index] = write
+        return write
+
     def queue_write(
-        self, tag: tuple[int, int, int], saved: "_HostActivation", *, max_pending: int = 2
+        self,
+        tag: tuple[int, int, int],
+        saved: "_HostActivation",
+        *,
+        max_pending: int = 2,
+        storage: torch.Tensor | None = None,
     ) -> Future[_NVMeActivation]:
         """Write a completed D2H on a worker with bounded checkpoint staging."""
         if self._writer_pool is None:
@@ -1137,7 +1176,15 @@ class _LayerByLayerNVMeActivations:
 
         def write():
             saved.ready.synchronize()
-            result = self.offload(tag, saved.tensor, source_device=saved.device)
+            if storage is None:
+                result = self.offload(tag, saved.tensor, source_device=saved.device)
+            else:
+                microbatch, group_id, index = tag
+                key = f"activation-{group_id}-{microbatch}-{index}.bin"
+                tensor = saved.tensor
+                storage[tensor.numel() * tensor.element_size() :].zero_()
+                offset = self.swap.submit_write(key, storage)
+                result = _NVMeActivation(key, saved.device, tensor.shape, tensor.dtype, offset)
             self.swap.wait_write()
             return result
 
@@ -1239,6 +1286,16 @@ class _LayerByLayerNVMeActivations:
         requests.extend(request for _, request in self._group_reads.values())
         self._queued_writes.clear()
         self._group_reads.clear()
+        for pending in self._group_write_pending:
+            if isinstance(pending, Future):
+                requests.append(pending)
+            elif pending is not None:
+                try:
+                    pending.synchronize()
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+        self._group_write_pending = [None, None]
         for request in requests:
             try:
                 request.result()
@@ -1285,6 +1342,10 @@ class _HostActivation(NamedTuple):
 class _DeviceActivation(NamedTuple):
     tensor: torch.Tensor
     ready: Any
+
+
+class _NVMeForwardActivation(NamedTuple):
+    checkpoint: Future[_NVMeActivation]
 
 
 class _CapturedNVMeActivation(NamedTuple):
@@ -1444,6 +1505,18 @@ class LayerByLayerActivationOffload:
         self._backward_sources: dict[tuple[int, int, int], _HostActivation | _NVMeActivation] = {}
         self._reload_events: dict[tuple[int, int, int], Any] = {}
 
+        self._group_inputs: dict[
+            tuple[int, int], torch.Tensor | _HostActivation | Future[_NVMeActivation]
+        ] = {}
+        self._shared_group_inputs: dict[tuple[int, int], Any] = {}
+        self._group_reader: ThreadPoolExecutor | None = None
+        self._group_reads: set[Future[_DeviceActivation]] = set()
+        self._group_copy_events: list[Any] = []
+        self._head_groups: set[int] = set()
+        self._head_reload: dict[
+            tuple[int, int], torch.Tensor | _DeviceActivation | Future[_DeviceActivation]
+        ] = {}
+
     def reserve_nvme(self, inputs: tuple[torch.Tensor, ...], *, num_groups: int) -> None:
         """Preallocate space for the layer-major checkpoint inputs on NVMe."""
         nvme = self._nvme
@@ -1454,6 +1527,173 @@ class LayerByLayerActivationOffload:
                 if tensor.is_cuda
             )
             nvme.swap.reserve(num_groups * bytes_per_group)
+
+    def save_group_activation(
+        self,
+        group_id: int,
+        microbatch: int,
+        tensor: torch.Tensor,
+        *,
+        gradient_checkpoints: Any,
+        gradient_tier: Literal["cpu", "gpu", "nvme"],
+        final: bool = False,
+    ) -> torch.Tensor | _NVMeForwardActivation:
+        """Save an input checkpoint and make the original GPU output or disk handle available."""
+        key = (group_id, microbatch)
+        if key in self._group_inputs:
+            raise RuntimeError(f"Duplicate activation checkpoint for group {group_id}, microbatch {microbatch}.")
+        if self._nvme is not None and self._nvme._backend != "native":
+            raise ValueError("Grouped activation offload requires the native NVMe backend.")
+        if not tensor.is_cuda or not tensor.numel():
+            self._group_inputs[key] = tensor.detach()
+            return tensor
+        label = f"group.x.{group_id} microbatch={microbatch}"
+        tag = (microbatch, group_id, 0)
+        nvme = self._nvme
+        if gradient_tier == "cpu" and (nvme is not None or final):
+            host, dependencies = gradient_checkpoints.acquire_activation_slot(microbatch, tensor)
+            saved = self._offload_group_to_slot(tensor, label, host, dependencies)
+            self._group_copy_events.append(saved.ready)
+            gradient_checkpoints.mark_activation_slot(microbatch, saved.ready)
+            if final:
+                self._shared_group_inputs[key] = gradient_checkpoints
+                self._group_inputs[key] = saved
+            else:
+                assert nvme is not None
+                write = nvme.queue_write(tag, saved, max_pending=self._nvme_pending_writes)
+                self._group_inputs[key] = write
+                gradient_checkpoints.mark_activation_slot(microbatch, write)
+        elif nvme is not None:
+            write = nvme.queue_group_write(
+                tag,
+                tensor,
+                lambda host, deps: self._offload_group_to_slot(tensor, label, host, deps),
+                max_pending=self._nvme_pending_writes,
+            )
+            self._group_inputs[key] = write
+            if gradient_tier == "nvme":
+                return _NVMeForwardActivation(write)
+        else:
+            saved = self._offload_to_host(tensor.detach(), label)
+            self._group_inputs[key] = saved
+            self._group_copy_events.append(saved.ready)
+        return tensor
+
+    def prefetch_group_forward_input(
+        self, handle: torch.Tensor | _NVMeForwardActivation
+    ) -> torch.Tensor | Future[_DeviceActivation]:
+        """Keep the GPU output or read its NVMe checkpoint without consuming it."""
+        if isinstance(handle, _NVMeForwardActivation):
+            return self._queue_group_read(handle.checkpoint, "activation.reload.group.x.forward")
+        return handle
+
+    def prefetch_group_backward_input(
+        self, group_id: int, microbatch: int
+    ) -> torch.Tensor | _DeviceActivation | Future[_DeviceActivation]:
+        """Consume one checkpoint and start its reload without waiting for NVMe."""
+        key = (group_id, microbatch)
+        source = self._group_inputs.pop(key)
+        if isinstance(source, torch.Tensor):
+            return source
+        label = "activation.reload.group.x.backward"
+        if isinstance(source, _HostActivation):
+            loaded = self._schedule_host_reload(source, label, allocation_stream=self.h2d_stream)
+            self._group_copy_events.append(loaded.ready)
+            shared_slot = self._shared_group_inputs.pop(key, None)
+            if shared_slot is not None:
+                shared_slot.mark_activation_slot(microbatch, loaded.ready)
+            return loaded
+        return self._queue_group_read(source, label)
+
+    def _queue_group_read(
+        self, source: Future[_NVMeActivation], label: str
+    ) -> Future[_DeviceActivation]:
+        if self._group_reader is None:
+            self._group_reader = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="activation-group-read"
+            )
+        assert self._nvme is not None
+        request = self._group_reader.submit(
+            self._nvme.reload_group_input,
+            source,
+            lambda host: self._schedule_host_reload(host, label, allocation_stream=self.h2d_stream),
+        )
+        self._group_reads.add(request)
+        return request
+
+    def _offload_group_to_slot(
+        self, tensor: torch.Tensor, name: str, host: torch.Tensor, dependencies: tuple
+    ) -> _HostActivation:
+        value = tensor.detach().contiguous()
+        producer = torch.cuda.current_stream(value.device)
+        label = f"activation.offload.{name}"
+        if self._copy_scheduler is not None and self._copy_scheduler.can_copy(host, value):
+            ready = self._submit_copy(host, value, label, (producer.record_event(), *dependencies))
+        else:
+            self.d2h_stream.wait_stream(producer)
+            with torch.cuda.stream(self.d2h_stream):
+                for pending in dependencies:
+                    if isinstance(pending, Future):
+                        pending.result()
+                    else:
+                        self._wait_copy(pending, self.d2h_stream)
+                with torch.cuda.nvtx.range(label):
+                    host.copy_(value, non_blocking=True)
+                value.record_stream(self.d2h_stream)
+                ready = self.d2h_stream.record_event()
+        return _HostActivation(value.device, host, ready)
+
+    def take_group_input(
+        self, handle: torch.Tensor | _DeviceActivation | Future[_DeviceActivation]
+    ) -> torch.Tensor:
+        """Order the current CUDA stream after the input's H2D transfer."""
+        if isinstance(handle, Future):
+            request = handle
+            handle = request.result()
+            self._group_reads.discard(request)
+        if isinstance(handle, _DeviceActivation):
+            tensor, ready = handle
+            stream = torch.cuda.current_stream(tensor.device)
+            self._wait_copy(ready, stream)
+            tensor.record_stream(stream)
+            return tensor
+        return handle
+
+    def _prefetch_head_input(self, group_id: int) -> None:
+        key = max((key for key in self._group_inputs if key[0] == group_id), default=None)
+        if key is not None:
+            self._head_reload[key] = self.prefetch_group_backward_input(*key)
+
+    @contextmanager
+    def group_head_checkpoint(
+        self, group_id: int, microbatch: int, tensor: torch.Tensor
+    ) -> Iterator[None]:
+        """Point a head checkpoint at the saved boundary instead of offloading it again."""
+        key = (group_id, microbatch)
+        if key not in self._group_inputs:
+            raise RuntimeError(f"Missing activation checkpoint for head microbatch {microbatch}.")
+        self._head_groups.add(group_id)
+        address, shape, stride = tensor.data_ptr(), tensor.shape, tensor.stride()
+
+        def pack(value):
+            if value.data_ptr() == address and value.shape == shape and value.stride() == stride:
+                return key
+            return value.detach()
+
+        def unpack(value):
+            if isinstance(value, torch.Tensor):
+                return value
+            if self._active_group != group_id:
+                raise RuntimeError("Head activation reloaded outside its backward group.")
+            handle = self._head_reload.pop(value, None)
+            if handle is None:
+                handle = self.prefetch_group_backward_input(*value)
+            if not self._head_reload:
+                self._prefetch_head_input(group_id)
+            return self.take_group_input(handle)
+
+        with saved_tensors_hooks(pack, unpack):
+            yield
 
     def _offload_to_host(self, tensor: torch.Tensor, name: str) -> _HostActivation:
         with torch.cuda.nvtx.range(f"activation offloading {name}"):
@@ -1623,7 +1863,9 @@ class LayerByLayerActivationOffload:
                 tag: source for group in stage.values() for tag, source in group._tensors.items()
             }
         try:
-            if self._nvme is not None:
+            if group_id in self._head_groups:
+                self._prefetch_head_input(group_id)
+            elif self._nvme is not None:
                 self._nvme.prefetch(stage)
             elif stage:
                 self._pending = deque(sorted(stage, reverse=True))
@@ -1636,6 +1878,9 @@ class LayerByLayerActivationOffload:
             if self._nvme is not None and reuse_loaded:
                 self._nvme.finish_group()
         finally:
+            if group_id in self._head_groups:
+                self._head_groups.remove(group_id)
+                self._head_reload.clear()
             self._groups.pop(group_id, None)
             self._pending.clear()
             self._loaded.clear()
@@ -1649,16 +1894,23 @@ class LayerByLayerActivationOffload:
         assert self._nvme is not None
         self._nvme.prefetch_group(self._groups[group_id])
 
-    def _schedule_host_reload(self, source: _HostActivation, label: str) -> _DeviceActivation:
+    def _schedule_host_reload(
+        self, source: _HostActivation, label: str, *, allocation_stream=None
+    ) -> _DeviceActivation:
         device, host, d2h_ready = source
         if self._copy_scheduler is not None:
-            tensor = torch.empty_like(host, device=device, pin_memory=False)
+            context = torch.cuda.stream(allocation_stream) if allocation_stream is not None else nullcontext()
+            with context:
+                tensor = torch.empty_like(host, device=device, pin_memory=False)
             if self._copy_scheduler.can_copy(tensor, host):
-                allocation = torch.cuda.current_stream(device).record_event()
-                ready = self._submit_copy(tensor, host, label, (d2h_ready, allocation))
+                stream = allocation_stream or torch.cuda.current_stream(device)
+                allocation = stream.record_event()
+                deps = (d2h_ready, allocation) if d2h_ready is not None else (allocation,)
+                ready = self._submit_copy(tensor, host, label, deps)
                 return _DeviceActivation(tensor, ready)
         with torch.cuda.stream(self.h2d_stream):
-            self._wait_copy(d2h_ready, self.h2d_stream)
+            if d2h_ready is not None:
+                self._wait_copy(d2h_ready, self.h2d_stream)
             tensor = _copy_tensor_to_device(device, host, non_blocking=True)
             ready = torch.cuda.Event()
             ready.record(self.h2d_stream)
@@ -1725,12 +1977,36 @@ class LayerByLayerActivationOffload:
 
     def close(self) -> None:
         """Drain storage I/O and release any outstanding boundary references."""
+        failure = None
+        if self._group_reader is not None:
+            self._group_reader.shutdown()
+            self._group_reader = None
+        for request in self._group_reads:
+            try:
+                request.result()
+            except Exception as error:
+                if failure is None:
+                    failure = error
+        for ready in self._group_copy_events:
+            try:
+                ready.synchronize()
+            except Exception as error:
+                if failure is None:
+                    failure = error
+        self._group_copy_events.clear()
+        self._group_reads.clear()
+        self._head_reload.clear()
+        self._head_groups.clear()
+        self._group_inputs.clear()
+        self._shared_group_inputs.clear()
         self._primed.clear()
         self._groups.clear()
         nvme, self._nvme = self._nvme, None
         model, self._model = self._model, None
         if nvme is not None:
             nvme.finish_step(model)
+        if failure is not None:
+            raise failure
 
 
 class ChunkOffloadHandler:

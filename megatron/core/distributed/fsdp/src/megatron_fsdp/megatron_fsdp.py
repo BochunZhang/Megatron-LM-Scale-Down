@@ -433,6 +433,16 @@ class MegatronFSDP(torch.nn.Module):
             raise ValueError(
                 "Overlapped layer-by-layer GraceAdam requires CPU weight and gradient offload."
             )
+        group_size = config.fsdp_layer_by_layer_group_size
+        if group_size < 1:
+            raise ValueError("FSDP weight group size must be positive.")
+        if group_size > 1 and (
+            not self.layer_by_layer_cpu_optimizer
+            or not self.cpu_offload_weight
+            or self.enable_fine_grained_param_gather_hook
+            or self.enable_fine_grained_param_gather_backward_hook
+        ):
+            raise ValueError("Grouped weight residency requires whole-layer FSDP3 CPU offload.")
         if config.fsdp_nvme_backend not in ("native", "rdma"):
             raise ValueError("FSDP swap backend must be native or rdma.")
         if config.fsdp_nvme_backend == "rdma" and not config.fsdp_nvme_path:
@@ -712,6 +722,7 @@ class MegatronFSDP(torch.nn.Module):
         self.backward_pre_hooks = {}
         self.grad_acc_hooks = {}
         self._active_layer_by_layer_unit = None
+        self._active_layer_by_layer_group = frozenset()
 
         """
         An FSDP unit is a module designed to manage the lifecycle of model parameters
@@ -725,6 +736,12 @@ class MegatronFSDP(torch.nn.Module):
         shard model parameters.
         """
         fsdp_unit_modules = self.fsdp_unit_modules
+
+        def _using_explicit_layer_weights(module):
+            return (
+                self._active_layer_by_layer_unit is module
+                or module in self._active_layer_by_layer_group
+            )
 
         def _param_list_for_submodule_unshard(
             module: nn.Module, pass_direction: Literal["forward", "backward"]
@@ -965,7 +982,7 @@ class MegatronFSDP(torch.nn.Module):
         def _pre_forward_param_unshard(
             module: nn.Module, *unused, deferred_prefetch: list[int] | None = None
         ):
-            if self._active_layer_by_layer_unit is module:
+            if _using_explicit_layer_weights(module):
                 return None
             # Unshard the parameters before the forward pass.
             input_training_state = module._training_state
@@ -1001,7 +1018,7 @@ class MegatronFSDP(torch.nn.Module):
             since such operations can trigger an autograd error that
             "the output is a view and is being modified in-place".
             """
-            if self._active_layer_by_layer_unit is module or not torch.is_grad_enabled():
+            if _using_explicit_layer_weights(module) or not torch.is_grad_enabled():
                 # No gradients / backward pass, don't attach the post-backward hook.
                 return args, kwargs
 
@@ -1157,14 +1174,15 @@ class MegatronFSDP(torch.nn.Module):
                     # Set PRE_BACKWARD state to skip resharding and forward pre-fetching
                     # when performing activation recomputation / gradient checkpointing.
                     sub_module._training_state = TrainingState.PRE_BACKWARD
-                # set all param buckets can be released
-                ag_pipeline = self.all_gather_pipeline
-                for bucket_id in range(ag_pipeline.num_buckets):
-                    group = self.param_and_grad_buffer.parameter_groups[bucket_id]
-                    if group.fsdp_unit_id is not None:
-                        ag_pipeline.bucket_can_be_released[
-                            ag_pipeline.get_bucket_key(bucket_id, bwd=False)
-                        ] = True
+                if self.ddp_config.fsdp_layer_by_layer_group_size == 1:
+                    # The grouped schedule releases its own slots after each group.
+                    ag_pipeline = self.all_gather_pipeline
+                    for bucket_id in range(ag_pipeline.num_buckets):
+                        group = self.param_and_grad_buffer.parameter_groups[bucket_id]
+                        if group.fsdp_unit_id is not None:
+                            ag_pipeline.bucket_can_be_released[
+                                ag_pipeline.get_bucket_key(bucket_id, bwd=False)
+                            ] = True
             # Track parameters that require gradient reduction and optimization.
             self._params_require_handle_grad = set()
             for param_group in self.param_and_grad_buffer.parameter_groups:
@@ -1181,7 +1199,7 @@ class MegatronFSDP(torch.nn.Module):
 
         @torch.compiler.disable
         def _post_forward(module: nn.Module, input: Any, output: Any):
-            if self._active_layer_by_layer_unit is module:
+            if _using_explicit_layer_weights(module):
                 return output
             # When composed with module-hook-based activation recomputation, the
             # post-backward hook is responsible for resharding the module parameters
@@ -1217,7 +1235,7 @@ class MegatronFSDP(torch.nn.Module):
 
             @torch.compiler.disable
             def forward_hook(_module, inputs, output):
-                if self._active_layer_by_layer_unit is _module:
+                if _using_explicit_layer_weights(_module):
                     return output
                 # Replace the output to avoid the output tensor being the same as
                 # the input tensor, which makes it impossible to identify which
@@ -1287,6 +1305,62 @@ class MegatronFSDP(torch.nn.Module):
             _process_post_backward_gradients(params)
 
         self.submit_layer_by_layer_gradients = submit_layer_by_layer_gradients
+
+        @torch.no_grad()
+        def submit_layer_by_layer_group_gradients(
+            params: tuple[torch.nn.Parameter, ...], gradients: tuple[torch.Tensor, ...]
+        ) -> None:
+            """Drain completed FP32 layer-group gradients through the FSDP buckets.
+
+            Args:
+                params: Trainable parameters of the completed layer group in backward order.
+                gradients: Matching FP32 gradients accumulated over all microbatches.
+            """
+            if not self.layer_by_layer_cpu_optimizer:
+                raise RuntimeError("Grouped layer-by-layer gradients require the FSDP CPU optimizer path.")
+
+            gradients_by_param = dict(zip(params, gradients, strict=True))
+            if len(gradients_by_param) != len(params):
+                raise ValueError("Grouped layer-by-layer gradients must contain each parameter once.")
+            for param, grad in gradients_by_param.items():
+                local = to_local_if_dtensor(param)
+                if grad.dtype != torch.float32 or grad.shape != local.shape or grad.device != local.device:
+                    raise ValueError(
+                        "Grouped layer-by-layer gradients must be FP32 on the parameter's device "
+                        "with its local shape."
+                    )
+
+            buffer = self.param_and_grad_buffer
+            bucket_groups = dict.fromkeys(
+                tuple(buffer.bucket_to_bucket_group[buffer.param_to_param_group[param]])
+                for param in params
+            )
+            grouped_params = [
+                tuple(
+                    param
+                    for bucket_id in bucket_group
+                    for param in buffer.parameter_groups[bucket_id].params
+                    if param.requires_grad
+                )
+                for bucket_group in bucket_groups
+            ]
+            if set(gradients_by_param) != {param for group in grouped_params for param in group}:
+                raise ValueError("Grouped layer-by-layer gradients must cover complete FSDP bucket groups.")
+
+            # Arm one existing communication bucket group at a time, so the
+            # all-layer FP32 accumulators do not consume transient FSDP slots.
+            for group in grouped_params:
+                for param in group:
+                    grad = gradients_by_param[param]
+                    if self.report_nan_in_param_grad:
+                        _check_nan_in_grad(grad)
+                    param.main_grad = param.get_main_grad()
+                    param.main_grad.copy_(grad)
+                    param.grad_added_to_main_grad = True
+                self._params_require_handle_grad.update(group)
+                _reduce_completed_stage_gradients(group)
+
+        self.submit_layer_by_layer_group_gradients = submit_layer_by_layer_group_gradients
 
         @contextmanager
         def layer_by_layer_unit(
@@ -1367,6 +1441,48 @@ class MegatronFSDP(torch.nn.Module):
                 release_module_parameters(module, bwd=False)
 
         self.layer_by_layer_replay_unit = layer_by_layer_replay_unit
+
+        def load_layer_by_layer_group(
+            layers: tuple[nn.Module, ...],
+            *,
+            slot_ready: torch.cuda.Event | None = None,
+            backward: bool = False,
+        ) -> torch.cuda.Event:
+            """Enqueue the per-layer gathers and return a group-ready CUDA event.
+
+            Background submissions supply a slot fence recorded by the compute stream.
+            A foreground submission uses the current stream as its fence by default.
+            """
+            stream = self.side_stream_for_param_gather
+            if slot_ready is None:
+                slot_ready = torch.cuda.current_stream(stream.device).record_event()
+            with torch.cuda.stream(stream):
+                stream.wait_event(slot_ready)
+                for layer in layers:
+                    self.all_gather_and_wait_parameters_ready(
+                        tuple(layer.parameters()), prefetch=False, bwd=backward
+                    )
+                return stream.record_event()
+
+        def release_layer_by_layer_group(layers: tuple[nn.Module, ...]) -> None:
+            """Release the group's logical weight slots after compute submission."""
+            for layer in layers:
+                release_module_parameters(layer, bwd=False)
+
+        @contextmanager
+        def layer_by_layer_group_compute(layers: tuple[nn.Module, ...]):
+            """Use loaded group weights without triggering per-layer FSDP hooks."""
+            assert self._active_layer_by_layer_unit is None
+            assert not self._active_layer_by_layer_group
+            self._active_layer_by_layer_group = frozenset(layers)
+            try:
+                yield
+            finally:
+                self._active_layer_by_layer_group = frozenset()
+
+        self.load_layer_by_layer_group = load_layer_by_layer_group
+        self.release_layer_by_layer_group = release_layer_by_layer_group
+        self.layer_by_layer_group_compute = layer_by_layer_group_compute
 
         fsdp_modules = []
         for name, module in root_module.named_modules():

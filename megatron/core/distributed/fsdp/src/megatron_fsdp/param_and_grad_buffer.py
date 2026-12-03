@@ -976,10 +976,12 @@ class MaxPoolAllocator(TemporaryBucketAllocator):
         fallback_to_persistent_buffer: bool = False,
         memory_buffer: Optional[GlobalMemoryBuffer] = None,
         bucket_sizes: Optional[Dict[int, int]] = None,
+        unit_group_size: int = 1,
     ):
         self.name = name
         self.fsdp_param_groups = fsdp_param_groups
         self.size = size  # Number of buffers in the pool (default is 2 for double buffering)
+        self.unit_group_size = unit_group_size
         self.allocation_tracker = {}  # tracking the global buffer allocation status
         self.bucket_alloc_index = {}  # map bucket ID to offset
         self.max_dtype_bucket_sizes = {}  # dtype -> [bucket sizes from smallest to largest]
@@ -999,6 +1001,19 @@ class MaxPoolAllocator(TemporaryBucketAllocator):
 
         # Asymmetrical Max-Pool Double Buffers
         self._build_fixed_max_pool(bucket_sizes)
+        if unit_group_size > 1:
+            # Each layer position in a group has its own set of bucket offsets.
+            for index, unit_id in enumerate(sorted(self.fsdp_unit_buckets)):
+                layer_offset = index % unit_group_size
+                for bucket_id in self.fsdp_unit_buckets[unit_id]:
+                    dtype = self.dtype_fn(self.fsdp_param_groups[bucket_id])
+                    if dtype == "float8":
+                        dtype = torch.uint8
+                    _, offset = self.bucket_alloc_index[bucket_id]
+                    offset += layer_offset * len(self.max_dtype_bucket_sizes[dtype])
+                    self.bucket_alloc_index[bucket_id] = (-1, offset)
+            for dtype, sizes in self.max_dtype_bucket_sizes.items():
+                self.max_dtype_bucket_sizes[dtype] = sizes * unit_group_size
         if bucket_sizes is not None:
             self.reserve_slots(bucket_sizes)
 
@@ -1047,12 +1062,13 @@ class MaxPoolAllocator(TemporaryBucketAllocator):
         self.backup_allocator = StorageResizeBasedBucketAllocator()
 
     def _assign_cuda_graph_slots(self):
-        """Give adjacent FSDP units alternating slots in both traversal directions."""
+        """Give adjacent groups of FSDP units alternating slots for graph replay."""
         self._fixed_graph_slots = True
         for index, unit_id in enumerate(sorted(self.fsdp_unit_buckets)):
+            slot = (index // self.unit_group_size) % self.size
             for bucket_id in self.fsdp_unit_buckets[unit_id]:
                 _, offset = self.bucket_alloc_index[bucket_id]
-                self.bucket_alloc_index[bucket_id] = (index % self.size, offset)
+                self.bucket_alloc_index[bucket_id] = (slot, offset)
 
     def _build_fixed_max_pool(self, precomputed_sizes: Optional[Dict[int, int]] = None):
         """
@@ -2842,12 +2858,15 @@ class ParamAndGradBuffer:
                 if cpu_offload or self.ddp_config.megatron_fsdp_max_pool_double_buffer
                 else FixedPoolAllocator
             )
+            weight_pool_kwargs = pool_kwargs.copy()
+            if self.ddp_config.fsdp_layer_by_layer_group_size > 1:
+                weight_pool_kwargs["unit_group_size"] = self.ddp_config.fsdp_layer_by_layer_group_size
             self.weight_alloc = FIXED_POOL_ALLOC_TYPE(
                 name="fsdp_params",
                 fsdp_param_groups=self.parameter_groups,
                 size=UB_BUFFER_NUM,
                 fallback_to_persistent_buffer=self.ddp_config.fsdp_db_use_persist_buf_on_alloc_fail,
-                **pool_kwargs,
+                **weight_pool_kwargs,
             )
             self.transpose_weight_alloc = FIXED_POOL_ALLOC_TYPE(
                 name="fsdp_fp8_transpose_params",
@@ -4880,15 +4899,16 @@ class GradReducePipeline:
         layer_by_layer_cpu_optimizer = ddp_config.fsdp_layer_by_layer_cpu_optimizer
         scheduler = self.buffer.copy_scheduler
         unit_id = self.buffer.parameter_groups[bucket_group[0]].fsdp_unit_id
+        max_pending_grad_offload_units = max(2, ddp_config.fsdp_layer_by_layer_group_size)
         if (
             layer_by_layer_cpu_optimizer
             and scheduler is not None
             and any(self.get_fsdp_buffer(bucket_id).cpu_offload for bucket_id in bucket_group)
             and unit_id not in self._priority_grad_tasks
-            and len(self._priority_grad_tasks) >= 2
+            and len(self._priority_grad_tasks) >= max_pending_grad_offload_units
         ):
-            # Bound private FP32 cast storage to two pending units. Boundary dx
-            # copies were already published by autograd and pass bulk D2H work.
+            # Private FP32 shards can outlive the communication slots. Allow a
+            # whole layer group to queue bulk D2H before draining the oldest unit.
             oldest = next(iter(self._priority_grad_tasks))
             for task in self._priority_grad_tasks.pop(oldest):
                 task.synchronize()

@@ -539,6 +539,15 @@ class TransformerConfig(ModelParallelConfig):
     layer_by_layer_recompute_group_size: int = 1
     """Checkpoint one input per consecutive group of this many whole decoder layers."""
 
+    layer_by_layer_grouped_training: bool = False
+    """Double-buffer whole recompute groups and run one backward replay per group."""
+
+    layer_by_layer_gradient_checkpoint_tier: Literal["cpu", "nvme", "gpu"] = "cpu"
+    """Storage for the short-lived gradients passed between grouped backward stages."""
+
+    layer_by_layer_gradient_checkpoint_nvme_path: str | None = None
+    """Scratch root for the reusable group boundary gradient slots on NVMe."""
+
     layer_by_layer_prefetch_nvme_groups: bool = False
     """Read the next native NVMe checkpoint group during the current group's backward."""
 

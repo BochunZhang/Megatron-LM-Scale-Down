@@ -14,6 +14,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.megatron_fsdp import Megat
 from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import (
     AllGatherPipeline,
     BucketStatus,
+    GradReducePipeline,
     PrefetchOrder,
 )
 
@@ -277,3 +278,115 @@ def test_layer_scope_submits_prefetch_before_body_returns(monkeypatch, backward)
             assert calls == ["AG"]
     assert calls[:2] == ["AG", "RS" if backward else "release"]
     assert calls[-1] == "release"
+
+
+def test_layer_group_drains_fp32_gradients_through_one_fsdp_bucket_group_at_a_time():
+    model = torch.nn.Sequential(
+        torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16),
+        torch.nn.Linear(2, 2, dtype=torch.bfloat16),
+    )
+    first, second, bias = model.parameters()
+    params = (second, bias, first)
+    gradients = tuple(torch.full(param.shape, i + 0.123, dtype=torch.float32) for i, param in enumerate(params))
+    gradients_by_param = dict(zip(params, gradients, strict=True))
+    groups = ((second, bias), (first,))
+    pending = []
+    reduced = []
+
+    def allocate(param):
+        pending.append(param)
+        return torch.zeros_like(param)
+
+    def reduce_gradients(ready, **_):
+        assert tuple(ready) == tuple(pending) == groups[len(reduced)]
+        for param in ready:
+            torch.testing.assert_close(param.main_grad, gradients_by_param[param].to(torch.bfloat16))
+            assert param.grad is None and not param.grad_added_to_main_grad
+        pending.clear()
+        reduced.append(tuple(ready))
+
+    bucket_map = {param: i for i, param in enumerate(model.parameters())}
+    buffer = SimpleNamespace(
+        param_to_param_group=bucket_map,
+        bucket_to_bucket_group={0: [0], 1: [1, 2], 2: [1, 2]},
+        parameter_groups=[
+            SimpleNamespace(
+                params=(param,),
+                requires_grad=True,
+                hfsdp_helper_gbuf=None,
+                main_grad_buffer=SimpleNamespace(is_data_distributed=True),
+            )
+            for param in bucket_map
+        ],
+    )
+    fsdp = SimpleNamespace(
+        module=model,
+        fsdp_unit_modules=[torch.nn.Linear],
+        enable_fine_grained_param_gather_hook=False,
+        enable_fine_grained_param_gather_backward_hook=False,
+        data_parallel_sharding_strategy="optim_grads_params",
+        ddp_config=SimpleNamespace(keep_fp8_transpose_cache=False),
+        _release_unit_params_after_use=True,
+        layer_by_layer_cpu_optimizer=True,
+        param_to_name={param: name for name, param in model.named_parameters()},
+        param_and_grad_buffer=buffer,
+        grad_reduce_pipeline=SimpleNamespace(reduce_gradients=reduce_gradients),
+        report_nan_in_param_grad=False,
+        suggested_RS_queue_capacity=None,
+        named_modules=model.named_modules,
+    )
+    for param in params:
+        param.get_main_grad = lambda param=param: allocate(param)
+
+    MegatronFSDP._register_fsdp_hooks(fsdp, model)
+    with pytest.raises(ValueError, match="complete FSDP bucket groups"):
+        fsdp.submit_layer_by_layer_group_gradients((first, second), (gradients[-1], gradients[0]))
+    with pytest.raises(ValueError, match="must be FP32"):
+        fsdp.submit_layer_by_layer_group_gradients(params, (gradients[0].bfloat16(), *gradients[1:]))
+    assert not pending and not reduced
+
+    fsdp.submit_layer_by_layer_group_gradients(params, gradients)
+    assert tuple(reduced) == groups
+    assert not fsdp._params_require_handle_grad
+
+
+@pytest.mark.parametrize(
+    "group_size,pending_units,cpu_offload,waits",
+    [(1, 2, True, True), (8, 2, True, False), (8, 8, True, True), (8, 8, False, False)],
+)
+def test_pending_post_rs_staging_is_bounded_by_group_size(
+    monkeypatch, group_size, pending_units, cpu_offload, waits
+):
+    class BeginCollective(Exception):
+        pass
+
+    tasks = {unit: [Mock()] for unit in range(pending_units)}
+    oldest = tasks[0][0]
+    retire_comm_slot = Mock()
+    pipeline = SimpleNamespace(
+        buffer=SimpleNamespace(
+            ddp_config=SimpleNamespace(
+                fsdp_layer_by_layer_cpu_optimizer=True,
+                fsdp_layer_by_layer_group_size=group_size,
+                fsdp_double_buffer=True,
+            ),
+            mp_policy=None,
+            copy_scheduler=object(),
+            parameter_groups=[SimpleNamespace(fsdp_unit_id=pending_units)],
+        ),
+        get_fsdp_buffer=Mock(return_value=SimpleNamespace(cpu_offload=cpu_offload)),
+        _priority_grad_tasks=tasks,
+        _enforce_double_buffer_limit=retire_comm_slot,
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock(side_effect=BeginCollective))
+
+    with pytest.raises(BeginCollective):
+        GradReducePipeline._bucket_group_gradient_reduce(pipeline, [0])
+
+    retire_comm_slot.assert_called_once_with([0])
+    if waits:
+        oldest.synchronize.assert_called_once_with()
+        assert 0 not in tasks
+    else:
+        oldest.synchronize.assert_not_called()
+        assert 0 in tasks

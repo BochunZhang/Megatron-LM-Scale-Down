@@ -111,12 +111,30 @@ def _forward_step(data_iterator, model, *, return_schedule_plan=False):
 
 
 @pytest.mark.parametrize(
-    ("level", "group_size", "stable_replay"),
-    [(1, 1, False), (2, 1, False), (2, 2, False), (3, 1, False), (2, 2, True)],
+    (
+        "level", "group_size", "stable_replay", "grouped_training", "num_microbatches",
+        "offload_x", "gradient_checkpoint_tier",
+    ),
+    [
+        (1, 1, False, False, 3, False, "cpu"),
+        (2, 1, False, False, 3, False, "cpu"),
+        (2, 2, False, False, 3, False, "cpu"),
+        (3, 1, False, False, 3, False, "cpu"),
+        (2, 2, True, False, 3, False, "cpu"),
+        (2, 2, False, True, 3, False, "cpu"),
+        (2, 2, True, True, 3, True, "cpu"),
+        (2, 2, False, True, 1, True, "cpu"),
+        (2, 2, True, True, 3, False, "gpu"),
+    ],
 )
-def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, stable_replay, monkeypatch):
+def test_layer_graph_warmup_matches_eager_optimizer_step(
+    level, group_size, stable_replay, grouped_training, num_microbatches, offload_x,
+    gradient_checkpoint_tier, monkeypatch
+):
     class DecoderLayer(nn.Linear):
         def forward(self, hidden_states, **kwargs):
+            if grouped_training:
+                self.layer_calls.append(torch.is_grad_enabled())
             return super().forward(hidden_states).tanh(), None
 
     class Plan(_Plan):
@@ -134,6 +152,8 @@ def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, stab
             self.warmup_steps = warmup_steps
             self.steps = self._step_replays = 0
             self.activation_store = None
+            self.gradient_checkpoints = None
+            self.gradient_checkpoint_config = None
             self._gradients = {}
             self.stage_keys = []
             self._stages = {}
@@ -173,6 +193,63 @@ def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, stab
 
     backward_prefetch = []
     threaded_prefetch = []
+    weight_events = []
+    occupied_slots = {}
+
+    def load_group(layers, *, slot_ready=None, backward=False):
+        begin = layers[0].layer_index
+        slot = (begin // group_size) % 2
+        assert slot not in occupied_slots
+        occupied_slots[slot] = layers
+        weight_events.append(("load_backward" if backward else "load_forward", begin))
+        return object()
+
+    def release_group(layers):
+        begin = layers[0].layer_index
+        assert occupied_slots.pop((begin // group_size) % 2) == layers
+        weight_events.append(("release", begin))
+
+    def use_group(layers):
+        begin = layers[0].layer_index
+        assert occupied_slots[(begin // group_size) % 2] == layers
+        weight_events.append(("compute", begin))
+        return nullcontext()
+
+    gradient_events = []
+
+    class MockGradientCheckpoints:
+        def __init__(self, *, num_microbatches, tier, **kwargs):
+            assert tier == gradient_checkpoint_tier
+            self.slots = [None] * num_microbatches
+
+        def save(self, mb, grad):
+            assert self.slots[mb] is None
+            self.slots[mb] = grad.detach()
+            gradient_events.append(("save", mb))
+
+        def prefetch(self, mb):
+            value, self.slots[mb] = self.slots[mb], None
+            assert value is not None
+            gradient_events.append(("prefetch", mb))
+            return value
+
+        def take(self, value):
+            return value
+
+        def close(self):
+            assert all(value is None for value in self.slots)
+
+    if grouped_training:
+        monkeypatch.setattr(schedules, "LayerByLayerGradientCheckpoints", MockGradientCheckpoints)
+        stream = SimpleNamespace(record_event=object, wait_event=lambda event: None)
+        monkeypatch.setattr(
+            fine_grained_activation_offload.PipelineOffloadManager,
+            "get_instance",
+            lambda: SimpleNamespace(d2h_stream=stream, h2d_stream=stream),
+        )
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
 
     def layer_scope(module, *, backward, gather_prefetched_weights=True, prefetch_executor=None):
         if prefetch_executor is not None:
@@ -184,16 +261,17 @@ def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, stab
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(schedules, "LayerByLayerCudaGraphs", CpuWarmup)
     fsdp = SimpleNamespace(
-        layer_by_layer_cpu_optimizer=stable_replay,
+        layer_by_layer_cpu_optimizer=stable_replay or grouped_training,
         cpu_offload_grad=False,
         cpu_offload_optimizer=False,
         ddp_config=SimpleNamespace(
             fsdp_layer_by_layer_overlap_cpu_optimizer=False,
             megatron_fsdp_cuda_graph_mode=level == 1,
+            fsdp_layer_by_layer_group_size=group_size if grouped_training else 1,
         ),
         param_and_grad_buffer=SimpleNamespace(
             weight_alloc=SimpleNamespace(_assign_cuda_graph_slots=lambda: None),
-            copy_scheduler=object() if stable_replay else None,
+            copy_scheduler=object() if stable_replay or grouped_training else None,
         ),
         _replace_param_with_raw_if_needed=lambda: None,
         layer_by_layer_unit=layer_scope,
@@ -201,11 +279,15 @@ def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, stab
         pre_backward=lambda: None,
         post_backward=lambda: None,
         submit_layer_by_layer_gradients=submit_gradients,
+        submit_layer_by_layer_group_gradients=submit_gradients,
+        load_layer_by_layer_group=load_group,
+        release_layer_by_layer_group=release_group,
+        layer_by_layer_group_compute=use_group,
         reduce_completed_stage_gradients=lambda *_: None,
     )
     monkeypatch.setattr(schedules, "find_megatron_fsdp", lambda model: fsdp)
 
-    num_layers = 3 if group_size == 2 else 2
+    num_layers = 7 if grouped_training else (3 if group_size == 2 else 2)
     model = _Model(
         TransformerConfig(
             num_layers=num_layers,
@@ -216,17 +298,49 @@ def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, stab
         )
     )
     model.layers = nn.ModuleList(DecoderLayer(4, 4) for _ in range(num_layers))
+    for index, layer in enumerate(model.layers):
+        layer.layer_index = index
+        layer.layer_calls = []
     reference = deepcopy(model)
     model.config.layer_by_layer_cuda_graph_level = level
     model.config.layer_by_layer_recompute_group_size = group_size
-    batches = tuple(torch.tensor(tokens) for tokens in ((1, 2), (3, 4), (5, 6)))
+    model.config.layer_by_layer_grouped_training = grouped_training
+    model.config.layer_by_layer_activation_offload = offload_x
+    model.config.layer_by_layer_gradient_checkpoint_tier = gradient_checkpoint_tier
+    batches = tuple(torch.tensor(tokens) for tokens in ((1, 2), (3, 4), (5, 6))[:num_microbatches])
     group = SimpleNamespace(size=lambda: 1)
     pg_collection = SimpleNamespace(pp=group, cp=group, dp=group, tp=group)
     actual_losses = layer_by_layer_forward_backward_no_pipelining(
         forward_step_func=forward_step, data_iterator=iter(enumerate(batches)), model=model,
         num_microbatches=len(batches), seq_length=2, micro_batch_size=1, pg_collection=pg_collection,
     )
-    if group_size == 2:
+    if grouped_training:
+        assert not occupied_slots
+        assert [event for event in weight_events if event[0].startswith("load")] == [
+            ("load_forward", 0), ("load_forward", 2), ("load_forward", 4),
+            ("load_forward", 6), ("load_backward", 2), ("load_backward", 0),
+        ]
+        assert [begin for event, begin in weight_events if event == "compute"] == [0, 2, 4, 6, 6, 4, 2, 0]
+        assert [begin for event, begin in weight_events if event == "release"] == [0, 2, 6, 4, 2, 0]
+        assert [
+            (phase, layer) for phase, layer, _ in model._layer_by_layer_cuda_graphs.stage_keys
+        ] == [
+            ("forward_group", i) for i in (0, 2, 4, 6) for _ in batches
+        ] + [
+            ("backward_group", i) for i in (6, 4, 2, 0) for _ in batches
+        ]
+        assert all(
+            layer.layer_calls == [False] * num_microbatches + [True] * num_microbatches
+            for layer in model.layers
+        )
+        model._layer_by_layer_cuda_graphs.gradient_checkpoints.close()
+        # Output head plus four group boundaries, including the final embedding reload.
+        assert Counter(gradient_events) == {
+            (operation, mb): 5
+            for operation in ("save", "prefetch")
+            for mb in range(num_microbatches)
+        }
+    elif group_size == 2:
         assert [
             (phase, layer) for phase, layer, _ in model._layer_by_layer_cuda_graphs.stage_keys
         ] == [
@@ -243,7 +357,7 @@ def test_layer_graph_warmup_matches_eager_optimizer_step(level, group_size, stab
             (model.layers[1], True),
             (model.layers[0], False),
         ]
-    if stable_replay:
+    if stable_replay and not grouped_training:
         assert threaded_prefetch == [
             (model.layers[1], False),
             (model.layers[2], False),
@@ -1376,3 +1490,189 @@ def test_layer_by_layer_schedule_matches_no_pipeline_update(
     torch.optim.SGD(model.parameters(), lr=0.1).step()
     torch.optim.SGD(baseline.parameters(), lr=0.1).step()
     torch.testing.assert_close(model.state_dict(), baseline.state_dict())
+
+
+@pytest.mark.parametrize("gradient_tier", ["cpu", "gpu", "nvme"])
+def test_group_activation_uses_bounded_nvme_slots_and_the_selected_forward_path(
+    tmp_path, monkeypatch, mock_nvme_aio, gradient_tier
+):
+    from concurrent.futures import Future
+
+    module = fine_grained_activation_offload
+    manager = SimpleNamespace(d2h_stream=object(), h2d_stream=object())
+    monkeypatch.setattr(module.PipelineOffloadManager, "get_instance", lambda: manager)
+    monkeypatch.setattr(torch.cuda.nvtx, "range", nullcontext)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: object())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
+    allocate = torch.empty
+
+    def allocate_on_cpu(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return allocate(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", allocate_on_cpu)
+    extension = sys.modules["megatron_nvme_aio"]
+    wait = extension.wait
+    read_started, allow_read = Event(), Event()
+
+    def pause_read(request):
+        if request[0] == "read":
+            read_started.set()
+            assert allow_read.wait(timeout=5)
+        wait(request)
+
+    monkeypatch.setattr(extension, "wait", pause_read)
+    offload = module.LayerByLayerActivationOffload(nvme_path=str(tmp_path), async_nvme=True)
+    d2h_targets, h2d_sources = [], []
+    completed = []
+    slot_owners = {}
+
+    def fake_ready(label):
+        return SimpleNamespace(wait=lambda _stream: None, synchronize=lambda: completed.append(label))
+
+    def offload_to_slot(value, name, host, dependencies):
+        for pending in dependencies:
+            if isinstance(pending, Future):
+                pending.result(timeout=5)
+            else:
+                pending.synchronize()
+        d2h_targets.append(host.data_ptr())
+        host.copy_(value.data)
+        return module._HostActivation(host.device, host, fake_ready(name))
+
+    def schedule_host_reload(source, label, *, allocation_stream):
+        assert allocation_stream is manager.h2d_stream
+        h2d_sources.append((label, source.tensor.data_ptr()))
+        return module._DeviceActivation(source.tensor.clone(), fake_ready(label))
+
+    monkeypatch.setattr(offload, "_offload_group_to_slot", offload_to_slot)
+    monkeypatch.setattr(offload, "_schedule_host_reload", schedule_host_reload)
+    first = torch.arange(4, dtype=torch.float32)
+    shared_host = torch.empty_like(first)
+    gradient_slots = SimpleNamespace(
+        acquire_activation_slot=lambda mb, _: (shared_host, (slot_owners[mb],) if mb in slot_owners else ()),
+        mark_activation_slot=slot_owners.__setitem__,
+    )
+
+    def unblock_read(pending):
+        assert read_started.wait(timeout=5)
+        assert not pending.done()
+        allow_read.set()
+
+    try:
+        offload.reserve_nvme((_CudaTensor(first),), num_groups=4)
+        for group in range(4):
+            value = _CudaTensor(first + group)
+            host_or_device = offload.save_group_activation(
+                group,
+                0,
+                value,
+                gradient_checkpoints=gradient_slots,
+                gradient_tier=gradient_tier,
+                final=group == 3,
+            )
+            pending = offload.prefetch_group_forward_input(host_or_device)
+            if gradient_tier == "nvme":
+                if group == 0:
+                    unblock_read(pending)
+                torch.testing.assert_close(offload.take_group_input(pending), value.data)
+            else:
+                assert offload.take_group_input(pending) is value
+        assert sum(operation == "read" for operation, _ in mock_nvme_aio) == (
+            4 if gradient_tier == "nvme" else 0
+        )
+
+        for group in reversed(range(4)):
+            pending = offload.prefetch_group_backward_input(group, 0)
+            if gradient_tier == "cpu" and group == 3:
+                assert pending.ready is slot_owners[0]
+            elif gradient_tier != "nvme" and not allow_read.is_set():
+                unblock_read(pending)
+            torch.testing.assert_close(offload.take_group_input(pending), first + group)
+
+        if gradient_tier == "cpu":
+            assert len(set(d2h_targets)) == 1
+            assert h2d_sources[0][1] == shared_host.data_ptr()
+            h2d_sources.pop(0)
+        else:
+            assert len(set(d2h_targets)) == 2
+        assert len({address for _, address in h2d_sources}) == 2
+        expected_writes = 3 if gradient_tier == "cpu" else 4
+        expected_reads = 8 if gradient_tier == "nvme" else expected_writes
+        assert sum(operation == "read" for operation, _ in mock_nvme_aio) == expected_reads
+        assert sum(operation == "write" for operation, _ in mock_nvme_aio) == expected_writes
+    finally:
+        allow_read.set()
+        offload.close()
+
+
+def test_group_head_checkpoint_reuses_boundary_with_torch_recomputation(monkeypatch):
+    from torch.utils.checkpoint import checkpoint
+
+    module = fine_grained_activation_offload
+    manager = SimpleNamespace(d2h_stream=object(), h2d_stream=object())
+    monkeypatch.setattr(module.PipelineOffloadManager, "get_instance", lambda: manager)
+    with closing(module.LayerByLayerActivationOffload()) as offload:
+        saved, losses = [], []
+        for microbatch in range(3):
+            x = torch.tensor(float(microbatch + 1), requires_grad=True)
+            host = offload.save_group_activation(
+                4, microbatch, x, gradient_checkpoints=None, gradient_tier="gpu", final=True
+            )
+            value = offload.take_group_input(offload.prefetch_group_forward_input(host))
+            value = value.detach().requires_grad_()
+            with offload.group_head_checkpoint(4, microbatch, value):
+                losses.append(checkpoint(lambda arg: arg.cos().square(), value, use_reentrant=False))
+            saved.append(value)
+        with offload.backward_group(4):
+            torch.autograd.backward(losses)
+        assert not offload._group_inputs
+        for value in saved:
+            torch.testing.assert_close(value.grad, -2 * value.cos() * value.sin())
+
+
+def test_group_cpu_activation_checkpoints_stay_separate_from_shared_head_slot(monkeypatch):
+    module = fine_grained_activation_offload
+    manager = SimpleNamespace(d2h_stream=object(), h2d_stream=object())
+    monkeypatch.setattr(module.PipelineOffloadManager, "get_instance", lambda: manager)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: object())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
+    checkpoint = torch.arange(4, dtype=torch.float32)
+    head_host = torch.empty_like(checkpoint)
+    shared_marks = []
+    fences = []
+
+    def copy_to_host(value, _name, host=None):
+        target = value.data.clone() if host is None else host.copy_(value.data)
+        ready = SimpleNamespace(wait=lambda _stream: None, synchronize=lambda: None)
+        return module._HostActivation(target.device, target, ready)
+
+    def copy_to_device(source, _label, *, allocation_stream):
+        fences.append(source.ready)
+        ready = SimpleNamespace(wait=lambda _stream: None, synchronize=lambda: None)
+        return module._DeviceActivation(source.tensor.clone(), ready)
+
+    owner = SimpleNamespace(
+        acquire_activation_slot=lambda mb, _: (head_host, ()),
+        mark_activation_slot=lambda mb, pending: shared_marks.append(pending),
+    )
+    with closing(module.LayerByLayerActivationOffload()) as offload:
+        monkeypatch.setattr(offload, "_offload_to_host", copy_to_host)
+        monkeypatch.setattr(
+            offload, "_offload_group_to_slot", lambda value, name, host, deps: copy_to_host(value, name, host)
+        )
+        monkeypatch.setattr(offload, "_schedule_host_reload", copy_to_device)
+        for group in range(3):
+            value = _CudaTensor(checkpoint + group)
+            result = offload.save_group_activation(
+                group, 0, value, gradient_checkpoints=owner, gradient_tier="cpu", final=group == 2
+            )
+            assert offload.prefetch_group_forward_input(result) is value
+        assert len(shared_marks) == 1
+        head = offload.prefetch_group_backward_input(2, 0)
+        assert fences[0] is shared_marks[0] and shared_marks[1] is head.ready
+        torch.testing.assert_close(offload.take_group_input(head), checkpoint + 2)
+        for group in (1, 0):
+            value = offload.take_group_input(offload.prefetch_group_backward_input(group, 0))
+            torch.testing.assert_close(value, checkpoint + group)
+        assert len(shared_marks) == 2

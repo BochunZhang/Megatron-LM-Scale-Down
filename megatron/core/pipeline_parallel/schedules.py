@@ -21,6 +21,9 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     LayerByLayerCapturedActivations,
 )
 from megatron.core.pipeline_parallel.layer_by_layer_cuda_graphs import LayerByLayerCudaGraphs
+from megatron.core.pipeline_parallel.layer_by_layer_grad_checkpoints import (
+    LayerByLayerGradientCheckpoints,
+)
 from megatron.core.pipeline_parallel.multimodule_communicator import MultiModulePipelineCommunicator
 from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 from megatron.core.pipeline_parallel.utils import (
@@ -994,6 +997,32 @@ def layer_by_layer_forward_backward_no_pipelining(
     )
 
     fsdp = find_megatron_fsdp(model)
+    grouped_training_enabled = getattr(config, "layer_by_layer_grouped_training", False)
+    grouped_training = grouped_training_enabled and not forward_only
+    if grouped_training_enabled and (
+        fsdp is None
+        or config.layer_by_layer_cuda_graph_level != 2
+        or group_size <= 1
+        or fsdp.ddp_config.fsdp_layer_by_layer_group_size != group_size
+        or not fsdp.layer_by_layer_cpu_optimizer
+        or fsdp.param_and_grad_buffer.copy_scheduler is None
+        or pg_collection.tp is None
+        or pg_collection.tp.size() != 1
+    ):
+        raise ValueError(
+            "Grouped layer-by-layer training requires TP=1 FSDP3, CPU Adam, Graph L2 and chunked copies."
+        )
+    if grouped_training_enabled and (
+        prefetch_nvme_groups or (activation_nvme_path and activation_nvme_backend != "native")
+    ):
+        raise ValueError("Grouped training uses per-microbatch read-ahead and supports native NVMe.")
+    gradient_checkpoint_tier = getattr(config, "layer_by_layer_gradient_checkpoint_tier", "cpu")
+    if grouped_training_enabled and gradient_checkpoint_tier not in ("cpu", "nvme", "gpu"):
+        raise ValueError("Grouped gradient checkpoints require the CPU, NVMe, or GPU tier.")
+    if grouped_training_enabled and gradient_checkpoint_tier == "nvme" and (
+        not activation_nvme_path or not config.layer_by_layer_gradient_checkpoint_nvme_path
+    ):
+        raise ValueError("Grouped NVMe gradient checkpoints require NVMe activations and a scratch path.")
     graphs = None
     captured_activations = None
 
@@ -1163,7 +1192,12 @@ def layer_by_layer_forward_backward_no_pipelining(
         hidden_states = tuple(embedding_outputs)
         del embedding_outputs
 
-    anchor = hidden_states[0].new_empty(0, requires_grad=True) if offload_activations else None
+    embedding_device = hidden_states[0].device
+    anchor = (
+        hidden_states[0].new_empty(0, requires_grad=True)
+        if offload_activations or grouped_training
+        else None
+    )
 
     def stage_inputs(outputs: tuple[torch.Tensor, ...]):
         if anchor is None:
@@ -1437,6 +1471,72 @@ def layer_by_layer_forward_backward_no_pipelining(
         fsdp.submit_layer_by_layer_gradients(params, gradients)
         return tuple(input_grads)
 
+    def prefetch_backward_group_input(index, mb):
+        begin = index * group_size
+        x = (
+            activation_offload.prefetch_group_backward_input(begin, mb)
+            if activation_offload is not None
+            else group_boundaries[begin][mb]
+        )
+        return x, gradient_checkpoints.prefetch(mb)
+
+    def graph_backward_group(index, layers, prefetched):
+        # Keep one microbatch's layer graphs alive until its backward. The
+        # FP32 accumulators remain live for the whole group.
+        begin = index * group_size
+        layer_params = tuple(
+            tuple(param for param in layer.parameters() if param.requires_grad)
+            for layer in reversed(layers)
+        )
+        params = tuple(param for group in layer_params for param in group)
+        gradients = graphs.gradient_buffers(params, dtype=torch.float32)
+        layer_gradients = []
+        offset = 0
+        for weights in layer_params:
+            layer_gradients.append(gradients[offset : offset + len(weights)])
+            offset += len(weights)
+
+        def compute(values):
+            value, dy, mask, rotary = values
+            with torch.enable_grad(), autocast():
+                intermediates = []
+                for layer in layers:
+                    x = value.detach().requires_grad_()
+                    value = graph_layer(layer, x, mask, rotary)
+                    intermediates.append((x, value))
+                for (x, y), weights, accumulators in zip(
+                    reversed(intermediates), layer_params, layer_gradients, strict=True
+                ):
+                    dy, *weight_grads = torch.autograd.grad(y, (x, *weights), dy)
+                    if accumulators:
+                        torch._foreach_add_(list(accumulators), weight_grads)
+                    del weight_grads
+            return (dy,)
+
+        for mb in reversed(range(num_microbatches)):
+            x, dy = prefetched
+            if mb:
+                prefetched = prefetch_backward_group_input(index, mb - 1)
+            elif index and num_microbatches > 1:
+                # The first microbatch in backward order was already saved as
+                # this group's dx. Its slot can feed the next group's first dy.
+                prefetched = prefetch_backward_group_input(index - 1, num_microbatches - 1)
+            else:
+                prefetched = None
+            with nvtx_range(f"bwd.microbatch.{mb}.group.{begin}"):
+                if activation_offload is not None:
+                    x = activation_offload.take_group_input(x)
+                dy = gradient_checkpoints.take(dy)
+                (dx,) = graphs.run_stage(
+                    ("backward_group", begin, ()),
+                    (x, dy, plans[mb].attention_mask, plans[mb].rotary_pos_emb),
+                    params,
+                    compute,
+                )
+                gradient_checkpoints.save(mb, dx)
+            del x, dy, dx
+        return prefetched, params, gradients
+
     def forward_grouped(layer_index, inputs):
         if graph_level in (2, 3):
             return graph_forward(layer_index, inputs)
@@ -1535,6 +1635,142 @@ def layer_by_layer_forward_backward_no_pipelining(
                 del outputs, inputs
         return grad_outputs
 
+    def wait_for_weight_group(index):
+        if index not in group_ready:
+            group_ready[index] = fsdp.load_layer_by_layer_group(weight_groups[index])
+        torch.cuda.current_stream().wait_event(group_ready[index])
+
+    def prefetch_weight_group(index, *, backward=False):
+        if not 0 <= index < len(weight_groups) or index in group_ready:
+            return None
+        slot_ready = torch.cuda.current_stream().record_event()
+
+        def load():
+            phase = "backward" if backward else "forward"
+            with torch.cuda.device(group_device), nvtx_range(
+                f"{phase}.prefetch_group.{index * group_size}"
+            ):
+                return fsdp.load_layer_by_layer_group(
+                    weight_groups[index], slot_ready=slot_ready, backward=backward
+                )
+
+        if prefetch_executor is not None:
+            return prefetch_executor.submit(load)
+        # Submit without an AG worker during warmup and first capture, when host
+        # CUDA work on other threads can interfere with capture.
+        group_ready[index] = load()
+        return None
+
+    def finish_weight_prefetch(index, submission):
+        if submission is not None:
+            # Only join submission. The consumer stream waits for GPU completion.
+            group_ready[index] = submission.result()
+
+    def release_weight_group(index):
+        fsdp.release_layer_by_layer_group(weight_groups[index])
+        del group_ready[index]
+
+    def prefetch_forward_input(inputs, mb):
+        source, inputs[mb] = inputs[mb], None
+        return (
+            activation_offload.prefetch_group_forward_input(source)
+            if activation_offload is not None
+            else source
+        )
+
+    def save_forward_group_input(begin, mb, value):
+        if activation_offload is None:
+            return value
+        return activation_offload.save_group_activation(
+            begin,
+            mb,
+            value,
+            gradient_checkpoints=gradient_checkpoints,
+            gradient_tier=gradient_checkpoint_tier,
+            final=begin == num_layers,
+        )
+
+    def forward_weight_groups(inputs):
+        if activation_offload is not None:
+            for mb, value in enumerate(inputs):
+                inputs[mb] = save_forward_group_input(0, mb, value)
+            del value
+        else:
+            group_boundaries[0] = tuple(inputs)
+        prefetched = prefetch_forward_input(inputs, 0)
+        for index, layers in enumerate(weight_groups):
+            begin = index * group_size
+            next_begin = begin + len(layers)
+            wait_for_weight_group(index)
+            submission = prefetch_weight_group(index + 1)
+            params = tuple(param for layer in layers for param in layer.parameters())
+            outputs = []
+
+            def compute(values):
+                value, mask, rotary = values
+                with torch.no_grad(), autocast():
+                    for layer in layers:
+                        value = graph_layer(layer, value, mask, rotary)
+                return (value,)
+
+            with fsdp.layer_by_layer_group_compute(layers), nvtx_range(f"forward.group.{begin}"):
+                for mb, plan in enumerate(plans):
+                    x = prefetched
+                    if mb + 1 < num_microbatches:
+                        prefetched = prefetch_forward_input(inputs, mb + 1)
+                    elif mb:
+                        # Keep the first output handle until we publish the
+                        # first input reload for the next group (or the head).
+                        prefetched = (
+                            activation_offload.prefetch_group_forward_input(outputs[0])
+                            if activation_offload is not None
+                            else outputs[0]
+                        )
+                    with nvtx_range(f"fwd.microbatch.{mb}.group.{begin}"):
+                        if activation_offload is not None:
+                            x = activation_offload.take_group_input(x)
+                        (y,) = graphs.run_stage(
+                            ("forward_group", begin, ()),
+                            (x, plan.attention_mask, plan.rotary_pos_emb),
+                            params,
+                            compute,
+                        )
+                        outputs.append(save_forward_group_input(next_begin, mb, y))
+                    del x, y
+            if activation_offload is None and index + 1 < len(weight_groups):
+                group_boundaries[next_begin] = tuple(outputs)
+            if num_microbatches == 1:
+                prefetched = prefetch_forward_input(outputs, 0)
+            else:
+                # The first handle was already issued at the tail of the group.
+                outputs[0] = None
+            inputs = outputs
+            finish_weight_prefetch(index + 1, submission)
+            if index + 2 < len(weight_groups):
+                release_weight_group(index)
+        return inputs, prefetched
+
+    def backward_weight_groups():
+        prefetched = None
+        for index in reversed(range(len(weight_groups))):
+            begin, layers = index * group_size, weight_groups[index]
+            if prefetched is None:
+                prefetched = prefetch_backward_group_input(index, num_microbatches - 1)
+            wait_for_weight_group(index)
+            submission = prefetch_weight_group(index - 1, backward=True)
+            with fsdp.layer_by_layer_group_compute(layers), backward_stage(f"group.{begin}"):
+                prefetched, params, gradients = graph_backward_group(index, layers, prefetched)
+            if activation_offload is None:
+                del group_boundaries[begin]
+            # AG and RS can share a communicator. Join host submission before RS.
+            finish_weight_prefetch(index - 1, submission)
+            fsdp.submit_layer_by_layer_group_gradients(params, gradients)
+            release_weight_group(index)
+        return tuple(
+            gradient_checkpoints.take(gradient_checkpoints.prefetch(mb))
+            for mb in range(num_microbatches)
+        )
+
     # Acquire the swap immediately before the scope that drains it on exit.
     activation_offload = captured_activations or (
         LayerByLayerActivationOffload(
@@ -1543,7 +1779,7 @@ def layer_by_layer_forward_backward_no_pipelining(
             model=model,
             policy=activation_policy,
             async_nvme=graph_level in (2, 3) or prefetch_nvme_groups,
-            nvme_pending_writes=max(2, num_microbatches) if prefetch_nvme_groups else 2,
+            nvme_pending_writes=max(2, num_microbatches) if (prefetch_nvme_groups or grouped_training) else 2,
             copy_scheduler=getattr(fsdp.param_and_grad_buffer, "copy_scheduler", None)
             if fsdp is not None else None,
         )
@@ -1581,18 +1817,51 @@ def layer_by_layer_forward_backward_no_pipelining(
         grouped = grouped and num_layers > 0
         group_boundaries = {}
         replay_layers = {}
+        if grouped_training:
+            if not num_layers:
+                raise ValueError("Grouped layer-by-layer training requires decoder layers.")
+            weight_groups = tuple(
+                tuple(
+                    plans[0].layer_module(index)
+                    for index in range(begin, min(begin + group_size, num_layers))
+                )
+                for begin in range(0, num_layers, group_size)
+            )
+            group_ready = {}
+            group_device = torch.cuda.current_device()
+            checkpoint_config = (
+                gradient_checkpoint_tier,
+                config.layer_by_layer_gradient_checkpoint_nvme_path,
+                num_microbatches,
+            )
+            if graphs.gradient_checkpoint_config != checkpoint_config:
+                if graphs.gradient_checkpoints is not None:
+                    graphs.gradient_checkpoints.close()
+                graphs.gradient_checkpoints = LayerByLayerGradientCheckpoints(
+                    tier=gradient_checkpoint_tier,
+                    nvme_path=config.layer_by_layer_gradient_checkpoint_nvme_path,
+                    num_microbatches=num_microbatches,
+                    copy_scheduler=fsdp.param_and_grad_buffer.copy_scheduler,
+                )
+                graphs.gradient_checkpoint_config = checkpoint_config
+            gradient_checkpoints = graphs.gradient_checkpoints
         if activation_offload is not None:
             num_boundaries = (num_layers + group_size - 1) // group_size
             if recompute == "attention-mlp":
                 num_boundaries *= 2
-            # The output head also retains one checkpoint input.
+            # In grouped CPU mode the output checkpoint stays in the gradient slots.
+            head_uses_nvme = not (grouped_training and gradient_checkpoint_tier == "cpu")
             if captured_activations is None:
-                activation_offload.reserve_nvme(hidden_states, num_groups=num_boundaries + 1)
-            if num_layers and recompute != "selective":
+                activation_offload.reserve_nvme(hidden_states, num_groups=num_boundaries + int(head_uses_nvme))
+            if num_layers and recompute != "selective" and not grouped_training:
                 for mb, value in enumerate(hidden_states):
                     prime_boundary(0, mb, value)
                 del value
-        for layer_index in range(num_layers):
+        if grouped_training:
+            stages.append((0, None, input_gradients, backward_roots(hidden_states)))
+            hidden_states = list(hidden_states)
+            head_inputs, head_prefetched = forward_weight_groups(hidden_states)
+        for layer_index in range(0 if grouped_training else num_layers):
             if not forward_only and (not grouped or layer_index == 0):
                 stages.append((layer_index, unit, input_gradients, backward_roots(hidden_states)))
             unit = plans[0].layer_module(layer_index) if fsdp is not None else None
@@ -1660,6 +1929,8 @@ def layer_by_layer_forward_backward_no_pipelining(
 
         if forward_only:
             head_inputs = hidden_states
+        elif grouped_training:
+            head_gradient_slots = [None] * num_microbatches
         else:
             if not grouped:
                 stages.append((num_layers, unit, input_gradients, backward_roots(hidden_states)))
@@ -1668,11 +1939,27 @@ def layer_by_layer_forward_backward_no_pipelining(
 
         forward_data_store = []
         losses = []
-        total_num_tokens = torch.zeros([], dtype=torch.int, device=head_inputs[0].device)
+        total_num_tokens = torch.zeros([], dtype=torch.int, device=embedding_device)
         with nvtx_range("forward.output"):
-            for mb, (plan, loss_func, value) in enumerate(
-                zip(plans, loss_funcs, head_inputs, strict=True)
-            ):
+            for mb, (plan, loss_func) in enumerate(zip(plans, loss_funcs, strict=True)):
+                if grouped_training:
+                    value = head_prefetched
+                    head_prefetched = (
+                        prefetch_forward_input(head_inputs, mb + 1)
+                        if mb + 1 < num_microbatches
+                        else None
+                    )
+                    if activation_offload is not None:
+                        value = activation_offload.take_group_input(value)
+                    value = _LayerByLayerBoundary.apply(
+                        anchor,
+                        value.detach(),
+                        head_gradient_slots,
+                        mb,
+                        partial(gradient_checkpoints.save, mb),
+                    )
+                else:
+                    value = head_inputs[mb]
                 if config.timers is not None:
                     config.timers('forward-compute', log_level=2).start()
                 with nvtx_range(f"fwd.microbatch.{mb}.output"), autocast():
@@ -1680,7 +1967,12 @@ def layer_by_layer_forward_backward_no_pipelining(
                         output = plan.postprocess(value)
                     else:
                         # Keep large vocabulary projections out of the retained graphs.
-                        with activation_checkpoint(num_layers, "output", microbatch=mb):
+                        head_checkpoint = (
+                            activation_offload.group_head_checkpoint(num_layers, mb, value)
+                            if grouped_training and activation_offload is not None
+                            else activation_checkpoint(num_layers, "output", microbatch=mb)
+                        )
+                        with head_checkpoint:
                             output = checkpoint(
                                 plan.postprocess,
                                 value,
@@ -1719,7 +2011,9 @@ def layer_by_layer_forward_backward_no_pipelining(
             if fsdp is not None and fsdp.layer_by_layer_cpu_optimizer:
                 fsdp.reduce_completed_stage_gradients(plans[0].output_parameters())
             del losses
-            if grouped:
+            if grouped_training:
+                input_gradients = backward_weight_groups
+            elif grouped:
                 input_gradients = partial(backward_grouped, input_gradients())
             while stages:
                 grad_outputs = input_gradients()

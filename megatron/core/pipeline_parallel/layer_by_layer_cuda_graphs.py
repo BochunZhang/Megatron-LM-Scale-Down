@@ -90,6 +90,8 @@ class LayerByLayerCudaGraphs:
         self.pool = torch.cuda.graph_pool_handle()
         self.host_nodes = _HostNodes() if level == 1 and nvme else None
         self.activation_store = None
+        self.gradient_checkpoints = None
+        self.gradient_checkpoint_config = None
         self.recording_iteration = False
         self._iteration_graph = None
         self._result = None
@@ -108,11 +110,13 @@ class LayerByLayerCudaGraphs:
         order = tuple(reversed(range(count)) if backward else range(count))
         return (order,) if self.level == 2 else tuple((mb,) for mb in order)
 
-    def gradient_buffers(self, params: tuple[torch.nn.Parameter, ...]) -> tuple[torch.Tensor, ...]:
-        """Reuse cleared stage gradients across layers with the same geometry."""
-        key = tuple(_tensor_signature(param) for param in params)
+    def gradient_buffers(
+        self, params: tuple[torch.nn.Parameter, ...], *, dtype: torch.dtype | None = None
+    ) -> tuple[torch.Tensor, ...]:
+        """Reuse cleared stage gradients across layers or groups with matching geometry."""
+        key = (dtype, tuple(_tensor_signature(param) for param in params))
         if key not in self._gradients:
-            self._gradients[key] = tuple(torch.empty_like(param) for param in params)
+            self._gradients[key] = tuple(torch.empty_like(param, dtype=dtype) for param in params)
         buffers = self._gradients[key]
         torch._foreach_zero_(list(buffers))
         return buffers
@@ -272,6 +276,10 @@ class LayerByLayerCudaGraphs:
         self._gradients.clear()
         self._batches = None
         self._result = None
+        if self.gradient_checkpoints is not None:
+            checkpoints, self.gradient_checkpoints = self.gradient_checkpoints, None
+            self.gradient_checkpoint_config = None
+            checkpoints.close()
         if self.activation_store is not None:
             self.activation_store.close()
             self.activation_store = None
