@@ -99,30 +99,37 @@ class _CopyDirection:
             self._condition.notify()
         self._worker.join()
 
-    def _next_ready(self) -> tuple[int, int, _Copy] | None:
+    def _take_ready_heads(self, limit: int) -> dict[CopyPriority, tuple[int, int, _Copy]]:
+        """Take the oldest ready request from up to `limit` distinct priorities."""
         with self._condition:
             while self._queue or not self._closing:
                 waiting = []
-                candidate = None
-                while self._queue:
+                ready = {}
+                while self._queue and len(ready) < limit:
                     entry = heapq.heappop(self._queue)
                     copy = entry[2]
+                    if copy.priority in ready:
+                        waiting.append(entry)
+                        continue
                     try:
                         if all(_dependency_ready(dependency) for dependency in copy.dependencies):
-                            candidate = entry
-                            break
+                            ready[copy.priority] = entry
+                            continue
                     except Exception as error:
                         copy.completion._fail(error)
                         continue
                     waiting.append(entry)
                 for entry in waiting:
                     heapq.heappush(self._queue, entry)
-                if candidate is not None:
-                    return candidate
+                if ready or (self._closing and not self._queue):
+                    return ready
                 # A producer may complete on another stream without submitting
                 # another copy. Check its CUDA event even without a host wakeup.
                 self._condition.wait(timeout=0.00005 if self._queue else None)
-            return None
+            return {}
+
+    def _next_ready(self) -> tuple[int, int, _Copy] | None:
+        return next(iter(self._take_ready_heads(1).values()), None)
 
     def _copy_chunk(self, copy: _Copy, chunk_done: torch.cuda.Event) -> bool:
         begin = copy.offset
