@@ -1344,6 +1344,12 @@ class _DeviceActivation(NamedTuple):
     ready: Any
 
 
+class _SharedCPUForwardActivation(NamedTuple):
+    source: _HostActivation
+    gradient_checkpoints: Any
+    microbatch: int
+
+
 class _NVMeForwardActivation(NamedTuple):
     checkpoint: Future[_NVMeActivation]
 
@@ -1537,8 +1543,8 @@ class LayerByLayerActivationOffload:
         gradient_checkpoints: Any,
         gradient_tier: Literal["cpu", "gpu", "nvme"],
         final: bool = False,
-    ) -> torch.Tensor | _NVMeForwardActivation:
-        """Save an input checkpoint and make the original GPU output or disk handle available."""
+    ) -> torch.Tensor | _SharedCPUForwardActivation | _NVMeForwardActivation:
+        """Save a checkpoint and return the source for its next forward consumer."""
         key = (group_id, microbatch)
         if key in self._group_inputs:
             raise RuntimeError(f"Duplicate activation checkpoint for group {group_id}, microbatch {microbatch}.")
@@ -1563,6 +1569,7 @@ class LayerByLayerActivationOffload:
                 write = nvme.queue_write(tag, saved, max_pending=self._nvme_pending_writes)
                 self._group_inputs[key] = write
                 gradient_checkpoints.mark_activation_slot(microbatch, write)
+            return _SharedCPUForwardActivation(saved, gradient_checkpoints, microbatch)
         elif nvme is not None:
             write = nvme.queue_group_write(
                 tag,
@@ -1580,11 +1587,19 @@ class LayerByLayerActivationOffload:
         return tensor
 
     def prefetch_group_forward_input(
-        self, handle: torch.Tensor | _NVMeForwardActivation
-    ) -> torch.Tensor | Future[_DeviceActivation]:
-        """Keep the GPU output or read its NVMe checkpoint without consuming it."""
+        self, handle: torch.Tensor | _SharedCPUForwardActivation | _NVMeForwardActivation
+    ) -> torch.Tensor | _DeviceActivation | Future[_DeviceActivation]:
+        """Prefetch the input without consuming its saved backward checkpoint."""
+        label = "activation.reload.group.x.forward"
+        if isinstance(handle, _SharedCPUForwardActivation):
+            loaded = self._schedule_host_reload(handle.source, label, allocation_stream=self.h2d_stream)
+            self._group_copy_events.append(loaded.ready)
+            # A later activation or dx may overwrite the slot only after both
+            # this H2D and any checkpoint write have finished reading it.
+            handle.gradient_checkpoints.mark_activation_slot(handle.microbatch, loaded.ready)
+            return loaded
         if isinstance(handle, _NVMeForwardActivation):
-            return self._queue_group_read(handle.checkpoint, "activation.reload.group.x.forward")
+            return self._queue_group_read(handle.checkpoint, label)
         return handle
 
     def prefetch_group_backward_input(

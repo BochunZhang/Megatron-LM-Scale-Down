@@ -1498,11 +1498,16 @@ def test_group_activation_uses_bounded_nvme_slots_and_the_selected_forward_path(
 ):
     from concurrent.futures import Future
 
+    from megatron.core.pipeline_parallel.layer_by_layer_grad_checkpoints import (
+        LayerByLayerGradientCheckpoints,
+    )
+
     module = fine_grained_activation_offload
     manager = SimpleNamespace(d2h_stream=object(), h2d_stream=object())
     monkeypatch.setattr(module.PipelineOffloadManager, "get_instance", lambda: manager)
     monkeypatch.setattr(torch.cuda.nvtx, "range", nullcontext)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: object())
+    compute_stream = SimpleNamespace(record_event=object)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: compute_stream)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *_: None)
     allocate = torch.empty
 
@@ -1524,13 +1529,14 @@ def test_group_activation_uses_bounded_nvme_slots_and_the_selected_forward_path(
     monkeypatch.setattr(extension, "wait", pause_read)
     offload = module.LayerByLayerActivationOffload(nvme_path=str(tmp_path), async_nvme=True)
     d2h_targets, h2d_sources = [], []
-    completed = []
-    slot_owners = {}
+    d2h_dependencies, grad_dependencies, forward_reloads = [], [], []
+    write_requests, grad_targets, completed = [], [], []
 
     def fake_ready(label):
         return SimpleNamespace(wait=lambda _stream: None, synchronize=lambda: completed.append(label))
 
     def offload_to_slot(value, name, host, dependencies):
+        d2h_dependencies.append(dependencies)
         for pending in dependencies:
             if isinstance(pending, Future):
                 pending.result(timeout=5)
@@ -1548,10 +1554,22 @@ def test_group_activation_uses_bounded_nvme_slots_and_the_selected_forward_path(
     monkeypatch.setattr(offload, "_offload_group_to_slot", offload_to_slot)
     monkeypatch.setattr(offload, "_schedule_host_reload", schedule_host_reload)
     first = torch.arange(4, dtype=torch.float32)
-    shared_host = torch.empty_like(first)
-    gradient_slots = SimpleNamespace(
-        acquire_activation_slot=lambda mb, _: (shared_host, (slot_owners[mb],) if mb in slot_owners else ()),
-        mark_activation_slot=slot_owners.__setitem__,
+    queue_write = offload._nvme.queue_write
+
+    def track_write(*args, **kwargs):
+        request = queue_write(*args, **kwargs)
+        write_requests.append(request)
+        return request
+
+    monkeypatch.setattr(offload._nvme, "queue_write", track_write)
+
+    def save_grad(host, _value, *, priority, dependencies, label):
+        grad_targets.append(host.data_ptr())
+        grad_dependencies.extend(dependencies)
+        return fake_ready(label)
+
+    gradient_slots = LayerByLayerGradientCheckpoints(
+        tier="cpu", nvme_path=None, num_microbatches=1, copy_scheduler=SimpleNamespace(submit=save_grad)
     )
 
     def unblock_read(pending):
@@ -1572,28 +1590,50 @@ def test_group_activation_uses_bounded_nvme_slots_and_the_selected_forward_path(
                 final=group == 3,
             )
             pending = offload.prefetch_group_forward_input(host_or_device)
-            if gradient_tier == "nvme":
-                if group == 0:
-                    unblock_read(pending)
-                torch.testing.assert_close(offload.take_group_input(pending), value.data)
-            else:
+            if gradient_tier == "nvme" and group == 0:
+                unblock_read(pending)
+            if gradient_tier == "gpu":
                 assert offload.take_group_input(pending) is value
+            else:
+                torch.testing.assert_close(offload.take_group_input(pending), value.data)
+                forward_reloads.append(pending)
         assert sum(operation == "read" for operation, _ in mock_nvme_aio) == (
             4 if gradient_tier == "nvme" else 0
         )
 
+        head_backward = None
         for group in reversed(range(4)):
             pending = offload.prefetch_group_backward_input(group, 0)
             if gradient_tier == "cpu" and group == 3:
-                assert pending.ready is slot_owners[0]
+                head_backward = pending
             elif gradient_tier != "nvme" and not allow_read.is_set():
                 unblock_read(pending)
             torch.testing.assert_close(offload.take_group_input(pending), first + group)
 
         if gradient_tier == "cpu":
-            assert len(set(d2h_targets)) == 1
-            assert h2d_sources[0][1] == shared_host.data_ptr()
-            h2d_sources.pop(0)
+            (shared_address,) = set(d2h_targets)
+            forward_label = "activation.reload.group.x.forward"
+            backward_label = "activation.reload.group.x.backward"
+            assert h2d_sources[:4] == [(forward_label, shared_address)] * 4
+            assert h2d_sources[4] == (backward_label, shared_address)
+            del h2d_sources[:5]
+
+            # Reusing the slot must wait for both readers of each earlier x.
+            assert not d2h_dependencies[0]
+            for previous, writer, dependencies in zip(
+                forward_reloads[:-1], write_requests, d2h_dependencies[1:], strict=True
+            ):
+                assert any(dep is writer for dep in dependencies)
+                assert any(dep is previous.ready for dep in dependencies)
+
+            # The first dx reuses the head's slot after both H2D readers.
+            dx = _CudaTensor(first + 100)
+            dx.contiguous = lambda: dx
+            gradient_slots.save(0, dx)
+            assert grad_targets == [shared_address]
+            assert any(dep is forward_reloads[-1].ready for dep in grad_dependencies)
+            assert any(dep is head_backward.ready for dep in grad_dependencies)
+            assert not any(isinstance(dep, Future) for dep in grad_dependencies)
         else:
             assert len(set(d2h_targets)) == 2
         assert len({address for _, address in h2d_sources}) == 2
@@ -1604,6 +1644,7 @@ def test_group_activation_uses_bounded_nvme_slots_and_the_selected_forward_path(
     finally:
         allow_read.set()
         offload.close()
+        gradient_slots.close()
 
 
 def test_group_head_checkpoint_reuses_boundary_with_torch_recomputation(monkeypatch):
@@ -1667,12 +1708,17 @@ def test_group_cpu_activation_checkpoints_stay_separate_from_shared_head_slot(mo
             result = offload.save_group_activation(
                 group, 0, value, gradient_checkpoints=owner, gradient_tier="cpu", final=group == 2
             )
-            assert offload.prefetch_group_forward_input(result) is value
-        assert len(shared_marks) == 1
+            loaded = offload.prefetch_group_forward_input(result)
+            if group < 2:
+                assert loaded is value
+            else:
+                torch.testing.assert_close(offload.take_group_input(loaded), checkpoint + 2)
+                assert fences[0] is shared_marks[0] and shared_marks[1] is loaded.ready
+        assert len(shared_marks) == 2
         head = offload.prefetch_group_backward_input(2, 0)
-        assert fences[0] is shared_marks[0] and shared_marks[1] is head.ready
+        assert fences[1] is shared_marks[0] and shared_marks[2] is head.ready
         torch.testing.assert_close(offload.take_group_input(head), checkpoint + 2)
         for group in (1, 0):
             value = offload.take_group_input(offload.prefetch_group_backward_input(group, 0))
             torch.testing.assert_close(value, checkpoint + group)
-        assert len(shared_marks) == 2
+        assert len(shared_marks) == 3
