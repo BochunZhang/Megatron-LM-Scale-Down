@@ -93,6 +93,10 @@ class DistributedDataParallelConfig:
     CG capture scope but is waited on during the capture scope.
     """
 
+    fsdp3_all_gather_after_previous_layer_gradient_accumulation: bool = False
+    """Wait for the previous gradient accumulation before backward parameter all-gather
+    when Megatron-FSDP-3 uses the same process group for all-gather and reduce-scatter."""
+
     fsdp_db_use_persist_buf_on_alloc_fail: bool = False
     """Whether to fall back to persistent buffer when a bucket does not
        fit FSDP double buffer size. If true, FSDP will use the persistently 

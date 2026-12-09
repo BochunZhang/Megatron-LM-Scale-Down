@@ -159,6 +159,10 @@ class DistributedDataParallelConfig:
     CG capture scope but is waited on during the capture scope.
     """
 
+    fsdp3_all_gather_after_previous_layer_gradient_accumulation: bool = False
+    """Wait for the previous gradient accumulation before backward parameter all-gather
+    when Megatron-FSDP-3 uses the same process group for all-gather and reduce-scatter."""
+
     outer_dp_sharding_strategy: str = 'no_shard'
     """
     Sharding strategy for outer data parallel group in Hybrid Sharded Data Parallel (HSDP) mode.

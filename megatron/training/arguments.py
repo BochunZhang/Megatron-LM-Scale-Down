@@ -3565,6 +3565,12 @@ def _add_experimental_args(parser):
                              "are not included in the symmetric buffer pool. May be necessary for NCCL "
                              "UBR or CUDA Graphs on hybrid architectures.")
     group.add_argument(
+        "--fsdp3-all-gather-after-previous-layer-gradient-accumulation",
+        action="store_true",
+        help="Wait for the previous gradient accumulation before Megatron-FSDP-3 backward "
+        "parameter all-gather on a process group shared with reduce-scatter.",
+    )
+    group.add_argument(
         "--fsdp-cpu-offload",
         nargs="+",
         choices=("optimizer", "weight", "gradient"),

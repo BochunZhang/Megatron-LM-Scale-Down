@@ -2319,6 +2319,7 @@ class ParamAndGradBuffer:
 
         self.ddp_config = ddp_config
         self.use_decoupled_grad = ddp_config.megatron_fsdp_use_decoupled_grad
+        self.grad_accumulation_events: dict[torch.distributed.ProcessGroup, torch.cuda.Event] = {}
         self.module = module
         self.bucketing_policy = bucketing_policy
         self.param_to_name = {p: name for name, p in self.module.named_parameters()}
@@ -4633,6 +4634,7 @@ class GradReducePipeline:
     def reset(self):
         """Handle the processing tasks and reset the pipeline."""
         self.wait_for_previous_grad_reduce(0)
+        self.buffer.grad_accumulation_events.clear()
         if self._priority_grad_tasks:
             self.buffer.synchronize_priority_gradients()
             self._priority_grad_tasks.clear()
@@ -5085,6 +5087,12 @@ class GradReducePipeline:
 
             # Record a checkpoint for the event to synchronize against the reduce-scatter stream.
             reduce_scatter_view_out_event = reduce_scatter_stream.record_event()
+            if (
+                ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
+                and ddp_config.fsdp3_all_gather_after_previous_layer_gradient_accumulation
+            ):
+                comm_group = rs_group if rs_group is not None else dp_group
+                self.buffer.grad_accumulation_events[comm_group] = reduce_scatter_view_out_event
 
         # Offload the accumulated / reduced gradients to CPU after the reduction.
         unsharded_offload_event = None
@@ -5532,6 +5540,18 @@ class AllGatherPipeline:
         for key, _, _ in prepared:
             self._track_bucket_gather(key, event)
 
+    def _wait_for_grad_accumulation(
+        self, group: torch.distributed.ProcessGroup, stream: torch.cuda.Stream, *, bwd: bool
+    ) -> None:
+        if bwd and getattr(
+            self.buffer.ddp_config, "fsdp3_all_gather_after_previous_layer_gradient_accumulation", False
+        ):
+            # Only wait on work already submitted on this communicator, before
+            # NCCL orders the gather after the caller's CUDA stream.
+            event = self.buffer.grad_accumulation_events.get(group)
+            if event is not None:
+                stream.wait_event(event)
+
     def all_gather_params(
         self,
         params: List[torch.Tensor],
@@ -5787,6 +5807,7 @@ class AllGatherPipeline:
                     for bucket_id in buckets:
                         self.async_bucket_gather(bucket_id, bwd)
                 continue
+            self._wait_for_grad_accumulation(dp_group, all_gather_stream, bwd=bwd)
             with torch.cuda.stream(all_gather_stream):
                 if (
                     (self._prefetch_graph_order is not None or self._prefetch_graphs)
@@ -5848,6 +5869,9 @@ class AllGatherPipeline:
         with torch.cuda.stream(self.ag_stream):
             self.ag_stream.wait_event(slot_ready)
             for bucket_id in buckets:
+                wbuf = self.get_fsdp_buffer(bucket_id, bwd)
+                if wbuf.is_data_distributed:
+                    self._wait_for_grad_accumulation(wbuf.data_parallel_group, self.ag_stream, bwd=bwd)
                 with nvtx_range(lambda: self.all_gather_nvtx_label([bucket_id], set(), bwd)):
                     self.async_bucket_gather(bucket_id, bwd)
 
