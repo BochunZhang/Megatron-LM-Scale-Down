@@ -1105,6 +1105,12 @@ def validate_args(args, defaults={}):
         if "optimizer" in args.fsdp_cpu_offload and args.use_precision_aware_optimizer:
             raise ValueError("Megatron-FSDP optimizer offload requires MCore-owned main weights.")
 
+    if args.fsdp3_persistent_kernel_rs_ag or args.fsdp3_launch_comm_first:
+        if not args.use_megatron_fsdp or args.data_parallel_sharding_strategy != "optim_grads_params":
+            raise ValueError("FSDP3 communication flags require Megatron FSDP with optim_grads_params.")
+        if args.fsdp3_persistent_kernel_rs_ag and args.fsdp3_all_gather_after_previous_layer_gradient_accumulation:
+            raise ValueError("Persistent RS/AG cannot gather after gradient accumulation.")
+
     if args.use_megatron_fsdp:
         # NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
         #       Please use `use_megatron_fsdp` instead, as all functionality will be migrated there.
@@ -1154,6 +1160,9 @@ def validate_args(args, defaults={}):
         assert args.ckpt_format == "fsdp_dtensor", \
             "Megatron-FSDP requires the `fsdp_dtensor` checkpointing format."
 
+        if args.fsdp3_persistent_kernel_rs_ag:
+            args.nccl_ub = True
+            args.disable_symmetric_registration = False
         if args.nccl_ub:
             # In Megatron-LM, required implementation for manual registration is already provided.
             # So we enable the manual registration by default when nccl-ub and use_megatron_fsdp is set.
@@ -3569,6 +3578,19 @@ def _add_experimental_args(parser):
         action="store_true",
         help="Wait for the previous gradient accumulation before Megatron-FSDP-3 backward "
         "parameter all-gather on a process group shared with reduce-scatter.",
+    )
+    group.add_argument(
+        "--fsdp3-persistent-kernel-rs-ag",
+        action="store_true",
+        default=False,
+        help="Fuse the previous layer's reduce-scatter and next backward prefetch in a "
+        "persistent multimem kernel, then accumulate gradients.",
+    )
+    group.add_argument(
+        "--fsdp3-launch-comm-first",
+        action="store_true",
+        default=False,
+        help="Wait for FSDP-3 communication launch events before computing the layer.",
     )
     group.add_argument(
         "--fsdp-cpu-offload",

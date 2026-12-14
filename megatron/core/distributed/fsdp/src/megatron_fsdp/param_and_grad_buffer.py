@@ -4591,6 +4591,13 @@ class GradReducePipeline:
         self.bucket_grad_ready_params = [set() for _ in range(self.buffer.num_buckets)]
         self.rs_stream = rs_stream
         self.check_nans = check_nans
+        cfg = self.buffer.ddp_config
+        if getattr(cfg, "fsdp3_persistent_kernel_rs_ag", False) or getattr(
+            cfg, "fsdp3_launch_comm_first", False
+        ):
+            from .fsdp3_communication import FSDP3Communication
+
+            self.buffer.fsdp3_comm = FSDP3Communication(self.buffer)
         self._nvtx_collective = (
             "AR" if self.buffer.ddp_config.data_parallel_sharding_strategy == "no_shard" else "RS"
         )
@@ -4916,6 +4923,38 @@ class GradReducePipeline:
                 task.synchronize()
         if ddp_config.fsdp_double_buffer:
             self._enforce_double_buffer_limit(bucket_group)
+
+        native = getattr(self.buffer, "fsdp3_comm", None)
+        if native is not None and native.active:
+            # Keep a real queue entry even while RS is waiting for the next prefetch.
+            # Its wait() submits an unpaired RS on eviction or at the backward tail.
+            native.stream.wait_stream(torch.cuda.current_stream())
+            for bucket_id in bucket_group:
+                gbuf = self.get_fsdp_buffer(bucket_id)
+                group = self.buffer.parameter_groups[bucket_id]
+                rs_group = self.buffer.dist_index.get_reduce_scatter_group(group.is_expert_param)
+                with torch.cuda.stream(native.stream):
+                    bucket = gbuf.fetch_bucket(dtype=mp_policy.grad_comm_dtype)
+                    op = gradient_reduce_preprocessing(
+                        bucket.data, gbuf.gradient_scaling_factor, ddp_config, allow_premul=False
+                    )
+                work = native.reduce(
+                    rs_group if rs_group is not None else gbuf.data_parallel_group,
+                    bucket.data,
+                    gbuf.get_shard_from_bucket(bucket),
+                    gbuf.get_shard_from_local_buffer(),
+                    op,
+                    self.grad_reduce_nvtx_label([bucket_id]),
+                    defer=async_op and native.can_fuse and group.fsdp_unit_id is not None,
+                )
+                self.bucket_status[bucket_id] = BucketStatus.COMMUNICATING
+                release = self._get_free_up_grad_bucket_closure(bucket_id)
+                if async_op:
+                    self.grad_reduce_queue.append((work, release, bucket_id))
+                else:
+                    work.wait()
+                    release()
+            return True
 
         current_stream = torch.cuda.current_stream()
         # CPU-offloaded gradient buffers. Sharded: the reduced gradient shard is
@@ -5709,6 +5748,15 @@ class AllGatherPipeline:
             if self.bucket_status[self.get_bucket_key(bucket_id, bwd)]
             in (BucketStatus.EMPTY, BucketStatus.PRESERVED)
         ]
+        native = getattr(self.buffer, "fsdp3_comm", None)
+        if native is not None and native.active:
+            # Only speculative backward gathers may consume a deferred gradient.
+            # A demand gather still has its own completion wait in wait_bucket_ready().
+            native.gather(self, ag_buckets, requested_buckets, bwd=bwd)
+            if not async_param_gather:
+                for bucket_id in ag_buckets:
+                    self.wait_bucket_ready(bucket_id, bwd)
+            return
         if len(ag_buckets) == 0:
             return
 
@@ -6142,7 +6190,7 @@ class AllGatherPipeline:
 
 
 @torch.no_grad()
-def gradient_reduce_preprocessing(grad_data, scaling_factor, ddp_config):
+def gradient_reduce_preprocessing(grad_data, scaling_factor, ddp_config, *, allow_premul=True):
     """
     Gradient reduce preprocessing for gradient averaging and gradient scaling.
     """
@@ -6156,7 +6204,7 @@ def gradient_reduce_preprocessing(grad_data, scaling_factor, ddp_config):
     elif ddp_config.average_in_collective:
         # Scaling overridden by AVG reduction.
         reduce_op = torch.distributed.ReduceOp.AVG
-    elif ddp_config.gradient_reduce_div_fusion and grad_data.dtype != torch.bfloat16:
+    elif allow_premul and ddp_config.gradient_reduce_div_fusion and grad_data.dtype != torch.bfloat16:
         # Fused SUM reduction.
         reduce_op = torch.distributed._make_nccl_premul_sum(scaling_factor)
     else:

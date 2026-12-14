@@ -93,6 +93,12 @@ class DistributedDataParallelConfig:
     CG capture scope but is waited on during the capture scope.
     """
 
+    fsdp3_persistent_kernel_rs_ag: bool = False
+    """Pair the previous FSDP-3 layer's RS with the next backward AG prefetch."""
+
+    fsdp3_launch_comm_first: bool = False
+    """Wait for the FSDP-3 communication grid launch before submitting compute."""
+
     fsdp3_all_gather_after_previous_layer_gradient_accumulation: bool = False
     """Wait for the previous gradient accumulation before backward parameter all-gather
     when Megatron-FSDP-3 uses the same process group for all-gather and reduce-scatter."""
