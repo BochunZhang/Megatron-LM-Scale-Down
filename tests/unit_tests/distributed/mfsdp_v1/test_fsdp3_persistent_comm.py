@@ -16,6 +16,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp import (
     distributed_data_parallel_config as config,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp import fsdp3_communication as comm
+from megatron.core.distributed.fsdp.src.megatron_fsdp import multimem
 from megatron.core.distributed.fsdp.src.megatron_fsdp import param_and_grad_buffer as pipelines
 from megatron.training.arguments import _add_experimental_args
 
@@ -55,7 +56,9 @@ def _setup(monkeypatch, *, persistent=True, launch=True, split=False):
         finally:
             stack.pop()
 
-    factory = Mock(return_value=stream)
+    accum = Mock()
+    factory = Mock(side_effect=[stream, accum])
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, s: None)
     factory.priority_range.return_value = (0, -1)
     monkeypatch.setattr(torch.cuda, "Stream", factory)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: stack[-1])
@@ -131,24 +134,45 @@ def _setup(monkeypatch, *, persistent=True, launch=True, split=False):
             source, output, op = rs
             assert op == torch.distributed.ReduceOp.SUM
             assert source.tolist() == [1.0, 3.0]
-            if ag is not None:
-                assert output.data_ptr() != source.data_ptr()
-                assert group is pg
             output.copy_(source.sum().reshape(1))
-        timeline.append("pair" if ag and rs else "rs" if rs else "ag")
+        timeline.append("rs" if rs else "ag")
 
-    monkeypatch.setattr(
-        comm, "_NativeCollectives", Mock(return_value=SimpleNamespace(launch=submit))
-    )
+    def enqueue(group, current, started, tasks):
+        assert current is stream and stack[-1] is stream and started is event
+        timeline.append("start")
+        for task in tasks:
+            if task.op is not None:
+                assert group is pg and task.send.data_ptr() != task.recv.data_ptr()
+                assert task.op == torch.distributed.ReduceOp.SUM
+                assert task.send.tolist() == [1.0, 3.0]
+                task.recv.copy_(task.send.sum().reshape(1))
+                timeline.append("rs")
+            else:
+                task.recv.fill_(5)
+                timeline.append("ag")
+        timeline.append("stop")
+        queue = Mock()
+        queue.finished.wait.side_effect = lambda: timeline.append("wait")
+
+        def wait(ticket, waiter):
+            assert waiter is accum and stack[-1] is accum
+            assert tasks[ticket - 1].op is not None
+            timeline.append(("ticket", ticket))
+
+        queue.wait.side_effect = wait
+        return queue
+
+    native = SimpleNamespace(launch=submit, enqueue=enqueue)
+    monkeypatch.setattr(comm, "_NativeCollectives", Mock(return_value=native))
 
     def record():
-        assert stack[-1] is stream
+        assert stack[-1] in (stream, accum)
         e = Mock()
         e.wait.side_effect = lambda: timeline.append("wait")
-        timeline.append(("done", grads[2].item()))
+        timeline.append(("add" if stack[-1] is accum else "done", grads[2].item()))
         return e
 
-    stream.record_event.side_effect = record
+    stream.record_event.side_effect = accum.record_event.side_effect = record
     reducer = pipelines.GradReducePipeline(buf, rs_stream=Mock())
     gather = pipelines.AllGatherPipeline(buf, ag_stream=Mock())
     return reducer, gather, params, grads, timeline
@@ -166,18 +190,21 @@ def _prefetch(gather, params):
 
 
 @pytest.mark.parametrize("launch", [False, True])
-def test_pair_keeps_independent_completion_and_accumulation(monkeypatch, launch):
+def test_queue_keeps_independent_completion_and_accumulation(monkeypatch, launch):
     reducer, gather, params, grads, log = _setup(monkeypatch, launch=launch)
     reducer.reduce_gradients([params[2]])
     assert not log
     _prefetch(gather, params)
-    assert log == ["pair"] + (["launch"] if launch else []) + [("done", 3), ("done", 7)]
+    assert log == ["start", "rs", "ag", "stop"] + (["launch"] if launch else []) + [
+        ("ticket", 1),
+        ("add", 7),
+    ]
     assert gather.bucket_status[(0, False)] == pipelines.BucketStatus.COMMUNICATING
     gather.wait_bucket_ready(0, True)
     assert log[-1] == "wait"
     assert gather.bucket_status[(0, False)] == pipelines.BucketStatus.READY_TO_USE
     reducer.reset()
-    assert log.count("pair") == 1 and not reducer.buffer.fsdp3_comm.pending
+    assert log.count("start") == 1 and not reducer.buffer.fsdp3_comm.pending
     assert grads[2].item() == 7
 
 
@@ -197,8 +224,8 @@ def test_unpaired_reduction_drains_once(monkeypatch, reason):
     if reason != "tail" and reason != "forward":
         assert grads[2].item() == 7
     reducer.reset()
-    assert log.count("rs") == 1 and "pair" not in log
-    assert log.count("launch") == log.count("rs") + log.count("ag")
+    assert log.count("rs") == log.count(("ticket", 1)) == log.count("launch") == 1
+    assert log.count("start") == log.count("stop") == (2 if reason == "split" else 1)
     assert grads[2].item() == 7 and not reducer.buffer.fsdp3_comm.pending
 
 
@@ -209,19 +236,47 @@ def test_launch_only_or_manual_registration_warmup(monkeypatch, persistent, regi
     reducer.reduce_gradients([params[2]])
     _prefetch(gather, params)
     assert log.count("rs") == log.count("ag") == 1
-    assert "pair" not in log and log.count("launch") == 2
+    assert "start" not in log and log.count("launch") == 2
     assert grads[2].item() == 7
     reducer.reset()
 
 
-def test_multibucket_hook_accumulates_after_last_communication(monkeypatch):
+def test_mixed_session_waits_only_for_rs_tickets(monkeypatch):
     reducer, gather, params, grads, log = _setup(monkeypatch)
     reducer.reduce_gradients([params[2], params[3]])
-    gather.buffer.fsdp3_comm.gather(gather, [0, 1], set(), bwd=True)
-    assert log[:6] == ["pair", "launch", ("done", 3), "pair", "launch", ("done", 3)]
+    scheduler = gather.buffer.fsdp3_comm
+    scheduler.gather(gather, [0, 1], set(), bwd=True)
+    assert log == [
+        "start",
+        "rs",
+        "rs",
+        "ag",
+        "ag",
+        "stop",
+        "launch",
+        ("ticket", 1),
+        ("add", 7),
+        ("ticket", 2),
+        ("add", 7),
+    ]
     assert grads.tolist() == [[3], [3], [7], [7]]
+    for i in (0, 1):
+        gather.wait_bucket_ready(i, True)
+    assert log[-2:] == ["wait", "wait"]
     reducer.reset()
-    assert log.count("pair") == 2
+    assert log.count("wait") == 4
+
+
+@pytest.mark.parametrize("bwd", [False, True])
+def test_ag_only_hook_starts_one_grid(monkeypatch, bwd):
+    _, gather, _, _, log = _setup(monkeypatch)
+    scheduler = gather.buffer.fsdp3_comm
+    scheduler.gather(gather, [0, 1], {0}, bwd=bwd)
+    scheduler.gather(gather, [2], set(), bwd=bwd)
+    assert log == ["start", "ag", "ag", "stop", "launch", "start", "ag", "stop", "launch"]
+    for i in range(3):
+        gather.wait_bucket_ready(i, bwd)
+    assert log[-3:] == ["wait"] * 3
 
 
 def test_registration_switch(monkeypatch):
@@ -247,7 +302,6 @@ def test_native_buffers_and_events():
     native = object.__new__(comm._NativeCollectives)
     native.ctas = 2
     native.lib = Mock()
-    native.lib.ncclPersistentReduceScatterAllGather.return_value = 0
     native.lib.ncclAllGatherConfig.return_value = 0
     native.lib.ncclReduceScatterConfig.return_value = 0
     native._comm = Mock(return_value=17)
@@ -255,12 +309,23 @@ def test_native_buffers_and_events():
     args = group, SimpleNamespace(device="cuda:0", cuda_stream=50), SimpleNamespace(cuda_event=54)
     ag = tensor(1, 128, torch.uint8), tensor(2, 512, torch.uint8)
     rs = tensor(3, 256, torch.float32), tensor(4, 64, torch.float32), torch.distributed.ReduceOp.SUM
-    native.launch(*args, ag=ag, rs=rs)
-    native.lib.ncclPersistentReduceScatterAllGather.assert_called_once_with(
-        3, 4, 64, 7, 0, 1, 2, 128, 1, 2, 17, 50, 54
-    )
-    for t in (*ag, *rs[:2]):
-        t.record_stream.assert_called_once_with(args[1])
+    with pytest.raises(ValueError, match="standalone"):
+        native.launch(*args, ag=ag, rs=rs)
+    for send, recv, op, expected in (
+        (*ag, None, (128, 1, 0, 0)),
+        (*rs, (64, 7, 0, 1)),
+        (tensor(5, 128, torch.bfloat16), tensor(6, 512, torch.bfloat16), None, (128, 9, 0, 0)),
+        (
+            tensor(7, 256, torch.float16),
+            tensor(8, 64, torch.float16),
+            torch.distributed.ReduceOp.MAX,
+            (64, 6, 2, 1),
+        ),
+    ):
+        desc = multimem.MultimemTask(send, recv, op, "test").descriptor(group, args[1])
+        assert (desc.count, desc.dtype, desc.op, desc.kind) == expected
+        for buf in (send, recv):
+            buf.record_stream.assert_called_once_with(args[1])
     native.launch(*args, ag=ag)
     native.launch(*args, rs=rs)
     for fn in [native.lib.ncclAllGatherConfig, native.lib.ncclReduceScatterConfig]:
@@ -286,3 +351,83 @@ def test_wrong_nccl_rejected(monkeypatch):
     monkeypatch.setattr(comm, "_loaded_nccl", lambda: lib)
     with pytest.raises(RuntimeError, match="persistent-multimem-ag-rs"):
         comm._NativeCollectives(persistent=True, launch_first=False)
+
+
+@pytest.mark.parametrize("fail", ["preflight", "submit", None])
+def test_queue_closes_only_after_successful_start(monkeypatch, fail):
+    lib, stream, event = Mock(), Mock(), Mock()
+    lib.ncclMultimemQueueSize.return_value = 1024
+    lib.ncclMultimemCheck.return_value = int(fail == "preflight")
+    lib.ncclMultimemStart.return_value = lib.ncclMultimemStop.return_value = 0
+    task = Mock()
+    task.descriptor.return_value = multimem._Descriptor()
+    monkeypatch.setattr(multimem, "_inflight", [])
+    monkeypatch.setattr(torch, "empty", Mock(return_value=Mock(data_ptr=lambda: 4096)))
+    queue = multimem.MultimemQueue(lib, 2, 2, stream.device)
+
+    def submit(ptr, desc, ticket):
+        assert ptr == 4096
+        ticket._obj.value += 1
+        return int(fail == "submit")
+
+    lib.ncclMultimemSubmit.side_effect = submit
+    with pytest.raises(RuntimeError) if fail else nullcontext():
+        queue.launch(1, object(), stream, event, [task, task])
+    assert (
+        lib.ncclMultimemStart.call_count
+        == lib.ncclMultimemStop.call_count
+        == int(fail != "preflight")
+    )
+    assert len(multimem._inflight) == int(fail != "preflight")
+    if not fail:
+        assert lib.ncclMultimemSubmit.call_count == 2
+        assert [call[0] for call in lib.method_calls][-4:] == [
+            "ncclMultimemStart",
+            "ncclMultimemSubmit",
+            "ncclMultimemSubmit",
+            "ncclMultimemStop",
+        ]
+
+
+def test_trace_retains_storage_and_records_device_function_names(monkeypatch, tmp_path):
+    lib, stream, started = Mock(), Mock(), Mock()
+    lib.ncclMultimemQueueSize.return_value = 1024
+    lib.ncclMultimemStart.return_value = lib.ncclMultimemCheck.return_value = 0
+    lib.ncclMultimemStop.return_value = 0
+    monkeypatch.setattr(multimem, "_inflight", [])
+    monkeypatch.setattr(multimem, "_capture", None)
+    monkeypatch.setattr(torch, "empty", Mock(return_value=Mock(data_ptr=lambda: 4096)))
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(uuid="GPU-abc")
+    )
+    queue = multimem.MultimemQueue(lib, 2, 2, stream.device)
+    rs, ag = Mock(label="L7"), Mock(label="L5")
+    rs.descriptor.return_value = multimem._Descriptor(1, 2, 100, 9, 0, 1)
+    ag.descriptor.return_value = multimem._Descriptor(3, 4, 100, 1, 0, 0)
+
+    def submit(ptr, desc, ticket):
+        ticket._obj.value += 1
+        return 0
+
+    def trace(ptr, ticket, cta, row):
+        assert ptr == 4096 and queue.finished.synchronize.called
+        row._obj.start = ticket * 100 + cta
+        row._obj.end = ticket * 100 + cta + 10
+        row._obj.ticket = ticket
+        row._obj.sm = 10 + cta
+        return 0
+
+    lib.ncclMultimemSubmit.side_effect = submit
+    lib.ncclMultimemTrace.side_effect = trace
+    multimem.start_multimem_trace()
+    queue.launch(1, object(), stream, started, [rs, ag])
+    add_done = Mock()
+    queue.retain_until(add_done)
+    assert multimem._inflight[0][1] == [queue.finished, add_done]
+    multimem.stop_multimem_trace(str(tmp_path))
+    rows = (tmp_path / "rank-0.csv").read_text().splitlines()
+    assert len(rows) == 5
+    assert rows[1] == "abc,0,0,0,1,10,ncclSymkRun_ReduceScatter_LDMC,9,0,100,110,L7"
+    assert rows[4] == "abc,0,0,1,2,11,ncclSymkRun_AllGather_STMC,1,0,201,211,L5"
+    assert multimem._capture is None

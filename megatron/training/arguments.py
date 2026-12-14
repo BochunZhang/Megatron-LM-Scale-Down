@@ -3583,8 +3583,8 @@ def _add_experimental_args(parser):
         "--fsdp3-persistent-kernel-rs-ag",
         action="store_true",
         default=False,
-        help="Fuse the previous layer's reduce-scatter and next backward prefetch in a "
-        "persistent multimem kernel, then accumulate gradients.",
+        help="Queue FSDP-3 reductions before gathers in a persistent multimem kernel. "
+        "Accumulate each gradient shard on a separate stream once its reduction completes.",
     )
     group.add_argument(
         "--fsdp3-launch-comm-first",

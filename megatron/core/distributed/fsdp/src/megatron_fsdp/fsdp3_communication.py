@@ -7,10 +7,13 @@ from __future__ import annotations
 import ctypes as ct
 import os
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
+
+from .multimem import MultimemQueue, MultimemTask, bind_multimem
 
 
 class _CollConfig(ct.Structure):
@@ -83,11 +86,7 @@ class _NativeCollectives:
         lib.ncclAllGatherConfig.argtypes = [*ag, ptr, ptr, ct.POINTER(_CollConfig)]
         lib.ncclReduceScatterConfig.argtypes = [*rs, ptr, ptr, ct.POINTER(_CollConfig)]
         if persistent:
-            if not hasattr(lib, "ncclPersistentReduceScatterAllGather"):
-                raise RuntimeError(
-                    "FSDP3 persistent fusion requires the NCCL 2.32.3 persistent-multimem-ag-rs build"
-                )
-            lib.ncclPersistentReduceScatterAllGather.argtypes = [*rs, *ag, ct.c_int, ptr, ptr, ptr]
+            bind_multimem(lib)
         self._comms = {}
 
     def _comm(self, group: dist.ProcessGroup, device: torch.device) -> int:
@@ -103,8 +102,16 @@ class _NativeCollectives:
             self._comms[key] = comm
         return self._comms[key]
 
+    def enqueue(self, group, stream, event, tasks: list[MultimemTask]) -> MultimemQueue:
+        """Start a dynamic queue for one ordered run of this communicator."""
+        queue = MultimemQueue(self.lib, self.ctas, len(tasks), stream.device)
+        queue.launch(self._comm(group, stream.device), group, stream, event, tasks)
+        return queue
+
     def launch(self, group, stream, event, *, ag=None, rs=None) -> None:
         """Submit exactly one operation, without opening a PyTorch coalescing group."""
+        if (ag is None) == (rs is None):
+            raise ValueError("Expected exactly one standalone operation")
         lib = self.lib
         ag_args, rs_args = (), ()
         if ag is not None:
@@ -127,15 +134,8 @@ class _NativeCollectives:
             tensor.record_stream(stream)
         comm = self._comm(group, stream.device)
         handle = event.cuda_event if event is not None else None
-        if ag_args and rs_args:
-            result = lib.ncclPersistentReduceScatterAllGather(
-                *rs_args, *ag_args, self.ctas, comm, stream.cuda_stream, handle
-            )
-        else:
-            fn = lib.ncclAllGatherConfig if ag_args else lib.ncclReduceScatterConfig
-            result = fn(
-                *(ag_args or rs_args), comm, stream.cuda_stream, ct.byref(_CollConfig(handle))
-            )
+        fn = lib.ncclAllGatherConfig if ag_args else lib.ncclReduceScatterConfig
+        result = fn(*(ag_args or rs_args), comm, stream.cuda_stream, ct.byref(_CollConfig(handle)))
         if result:
             raise RuntimeError(
                 f"FSDP3 NCCL submission failed ({result}): {lib.ncclGetErrorString(result)!r}"
@@ -164,7 +164,7 @@ class _Reduction:
 
 
 class FSDP3Communication:
-    """Match the previous layer's pending RS with this hook's backward AG prefetch."""
+    """Schedule FSDP3 RS, AG and independent gradient accumulation."""
 
     def __init__(self, buffer) -> None:
         self.buffer = buffer
@@ -191,8 +191,9 @@ class FSDP3Communication:
             )
         self.native = _NativeCollectives(persistent=self.persistent, launch_first=self.launch_first)
         self.stream = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
+        self.accumulation_stream = torch.cuda.Stream() if self.persistent else None
         self.started = None
-        if self.launch_first:
+        if self.launch_first or self.persistent:
             # Materialize a timing-disabled handle once. Each NCCL call re-records it
             # at the grid launch boundary before the consumer enqueues its wait.
             self.started = torch.cuda.Event(enable_timing=False)
@@ -212,72 +213,95 @@ class FSDP3Communication:
         return self.launch_first or self.can_fuse
 
     def _submit(self, group, compute, *, ag=None, rs=None):
-        self.native.launch(group, self.stream, self.started, ag=ag, rs=rs)
-        if self.started is not None:
+        self.native.launch(
+            group, self.stream, self.started if self.launch_first else None, ag=ag, rs=rs
+        )
+        if self.launch_first:
             compute.wait_event(self.started)
 
     def reduce(self, group, source, shard, target, op, label, *, defer: bool) -> _Reduction:
-        """Queue RS only while a following backward prefetch can consume it."""
+        """Defer layer reductions until the next communication hook or eviction."""
         work = _Reduction(self, group, source, shard, target, op, label)
         self.pending.append(work)
         if not defer:
             self.flush()
         return work
 
-    def _reduce(self, work, compute, ag=None):
-        # Stock RS uses its own slice in-place. Fused LDMC needs a disjoint result
-        # so no rank can overwrite a peer's input during the paired operation.
-        output = torch.empty_like(work.shard) if ag is not None else work.shard
-        self._submit(work.group, compute, ag=ag, rs=(work.source, output, work.op))
-        return output
-
-    def _accumulate(self, work, output):
-        # All launches in this hook have been submitted on this stream. Keep
-        # the parameter completion separate from the later bucket release.
+    def _accumulate(self, work, output, stream) -> None:
+        # The output is allocated on the communication stream. Its storage must
+        # remain live until the independent accumulation stream has consumed it.
+        if stream is not self.stream:
+            output.record_stream(stream)
+            work.target.record_stream(stream)
         work.target.add_(output)
-        work.done = self.stream.record_event()
+        work.done = stream.record_event()
+
+    def _dispatch(self, compute, gathers, pipeline=None) -> None:
+        """Submit a hook's reductions, then its gathers, in stable rank order."""
+        pending, self.pending = self.pending, []
+        if not self.can_fuse:
+            # Launch-only mode or user-buffer registration warm-up.
+            for work in pending:
+                with torch.cuda.nvtx.range(work.label):
+                    self._submit(work.group, compute, rs=(work.source, work.shard, work.op))
+                    self._accumulate(work, work.shard, self.stream)
+            for group, key, ag, label in gathers:
+                with torch.cuda.nvtx.range(label):
+                    self._submit(group, compute, ag=ag)
+                pipeline._track_bucket_gather(key, self.stream.record_event())
+            return
+
+        # Stage allocations and descriptors before a resident grid can block an
+        # allocator sync. RS always writes a disjoint shard, even at the tail.
+        requests = []
+        for work in pending:
+            task = MultimemTask(work.source, torch.empty_like(work.shard), work.op, work.label)
+            requests.append((work.group, task, work, None))
+        for group, key, ag, label in gathers:
+            requests.append((group, MultimemTask(*ag, None, label), None, key))
+
+        # A FIFO borrows one communicator's windows and barrier slots. Never
+        # reorder requests to coalesce disjoint runs of the same communicator.
+        gate = self.launch_first
+        for group, run in groupby(requests, key=lambda request: request[0]):
+            batch = list(run)
+            tasks = [entry[1] for entry in batch]
+            with torch.cuda.nvtx.range("FSDP Multimem " + " | ".join(t.label for t in tasks)):
+                queue = self.native.enqueue(group, self.stream, self.started, tasks)
+            if gate:
+                compute.wait_event(self.started)
+                gate = False
+            for ticket, (_, task, work, key) in enumerate(batch, 1):
+                if work is not None:
+                    with torch.cuda.stream(self.accumulation_stream):
+                        queue.wait(ticket, self.accumulation_stream)
+                        self._accumulate(work, task.recv, self.accumulation_stream)
+                        queue.retain_until(work.done)
+                else:
+                    # Consumers retain their per-bucket wait. The event follows
+                    # the grid on the communication stream, independent of add_.
+                    pipeline._track_bucket_gather(key, queue.finished)
 
     def flush(self) -> None:
-        """Submit remaining reductions in FIFO order without requiring another AG."""
-        if not self.pending:
-            return
-        compute = torch.cuda.current_stream()
-        with torch.cuda.stream(self.stream):
-            while self.pending:
-                work = self.pending.pop(0)
-                with torch.cuda.nvtx.range(work.label):
-                    self._accumulate(work, self._reduce(work, compute))
+        """Submit RS-only work at the backward tail or before buffer reuse."""
+        if self.pending:
+            compute = torch.cuda.current_stream()
+            with torch.cuda.stream(self.stream):
+                self._dispatch(compute, [])
 
     def gather(self, pipeline, bucket_ids, requested, *, bwd: bool) -> None:
-        """Install completion events separately from the launch-only compute waits."""
+        """Batch mixed-precision prefetches without waiting for each grid launch."""
         compute = torch.cuda.current_stream()
         self.stream.wait_stream(compute)
-        reduced = []
         with torch.cuda.stream(self.stream):
+            gathers = []
             for bucket_id in bucket_ids:
                 key = pipeline.get_bucket_key(bucket_id, bwd)
                 pipeline.bucket_can_be_released[key] = False
                 pipeline.recycle_unused_buckets()
                 weights = pipeline.get_fsdp_buffer(bucket_id, bwd)
-                group = weights.data_parallel_group
                 full = weights.fetch_bucket(set_param_data=True).data
                 ag = (weights.get_shard_from_local_buffer(), full)
-                work = None
-                if bwd and bucket_id not in requested:
-                    work = next((r for r in self.pending if r.group is group), None)
                 label = pipeline.all_gather_nvtx_label([bucket_id], requested, bwd)
-                if work is not None:
-                    self.pending.remove(work)
-                    with torch.cuda.nvtx.range(f"FSDP Persistent {work.label} | {label}"):
-                        reduced.append((work, self._reduce(work, compute, ag)))
-                else:
-                    with torch.cuda.nvtx.range(label):
-                        self._submit(group, compute, ag=ag)
-                pipeline._track_bucket_gather(key, self.stream.record_event())
-            if bwd:
-                while self.pending:
-                    work = self.pending.pop(0)
-                    with torch.cuda.nvtx.range(work.label):
-                        reduced.append((work, self._reduce(work, compute)))
-                for work, output in reduced:
-                    self._accumulate(work, output)
+                gathers.append((weights.data_parallel_group, key, ag, label))
+            self._dispatch(compute, gathers, pipeline)

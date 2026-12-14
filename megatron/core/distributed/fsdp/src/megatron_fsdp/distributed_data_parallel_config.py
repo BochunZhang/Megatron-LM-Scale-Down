@@ -94,7 +94,7 @@ class DistributedDataParallelConfig:
     """
 
     fsdp3_persistent_kernel_rs_ag: bool = False
-    """Pair the previous FSDP-3 layer's RS with the next backward AG prefetch."""
+    """Queue FSDP-3 multimem tasks, issuing reductions before gathers and accumulating on RS completion."""
 
     fsdp3_launch_comm_first: bool = False
     """Wait for the FSDP-3 communication grid launch before submitting compute."""
