@@ -94,6 +94,10 @@ class MultimemOptions:
         if not all(0 <= n <= 0xFFFFFFFF for n in (self.ag_cycles, self.rs_cycles)):
             raise ValueError("Multimem pauses must fit unsigned 32-bit SM cycles")
 
+    def ag_cycles_for_batch(self, rs_prefix: int) -> int:
+        """In overlap mode, throttle AG only when it shares a grid with RS."""
+        return self.ag_cycles if not self.overlap or rs_prefix else 0
+
     @property
     def extended(self) -> bool:
         """Whether this request needs the extended NCCL producer API."""
@@ -318,7 +322,7 @@ class MultimemQueue:
                 self.lib.ncclMultimemStartEx(
                     *args,
                     self.rs_prefix,
-                    options.ag_cycles,
+                    options.ag_cycles_for_batch(self.rs_prefix),
                     options.rs_cycles,
                     3 if options.qos else 0,
                 )
@@ -359,9 +363,10 @@ class MultimemGraphBatch(MultimemQueue):
         self.options = options
         descriptors = [task.descriptor(group, stream) for task in tasks]
         prefix = self._split(tasks, descriptors)
+        ag_cycles = options.ag_cycles_for_batch(prefix)
         batch = (_PlanTask * len(tasks))(
             *(
-                _PlanTask(d, options.rs_cycles if d.kind else options.ag_cycles, int(options.qos))
+                _PlanTask(d, options.rs_cycles if d.kind else ag_cycles, int(options.qos))
                 for d in descriptors
             )
         )

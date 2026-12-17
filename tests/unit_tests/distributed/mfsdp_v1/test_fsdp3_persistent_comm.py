@@ -548,6 +548,30 @@ def test_dual_grid_submission(monkeypatch, ag_pause, rs_pause, qos):
     assert lib.ncclMultimemStartEx.call_count == 1
 
 
+@pytest.mark.parametrize("overlap,expected", [(True, 0), (False, 16384)])
+def test_ag_only_pause_matches_fifo_and_graph(monkeypatch, overlap, expected):
+    lib, stream, event = Mock(), Mock(), Mock()
+    lib.ncclMultimemQueueSize.return_value = 2048
+    lib.ncclMultimemCheck.return_value = lib.ncclMultimemStartEx.return_value = 0
+    lib.ncclMultimemStop.return_value = lib.ncclMultimemPlanRecord.return_value = 0
+    monkeypatch.setattr(multimem, "_inflight", multimem.deque())
+    monkeypatch.setattr(torch, "empty", Mock(return_value=Mock(data_ptr=lambda: 4096)))
+    options = multimem.MultimemOptions(overlap=overlap, ag_cycles=16384, rs_cycles=32)
+    task = Mock()
+    task.descriptor.return_value = multimem._Descriptor(1, 2, 64, 9, 0, 0)
+
+    def publish(ptr, desc, ticket):
+        ticket._obj.value += 1
+        return 0
+
+    lib.ncclMultimemSubmit.side_effect = publish
+    queue = multimem.MultimemQueue(lib, 4, 1, stream.device, options=options)
+    queue.launch(1, object(), stream, event, [task])
+    assert lib.ncclMultimemStartEx.call_args.args[-4:] == (0, expected, 32, 0)
+    multimem.MultimemGraphBatch(lib, 4, options, set(), (1, 2, 128), stream, [task], object(), 1)
+    assert lib.ncclMultimemPlanRecord.call_args.args[4][0].pause_cycles == expected
+
+
 def test_qos_requires_supported_nccl_and_balanced_references(monkeypatch):
     with pytest.raises(RuntimeError, match="ncclMultimemQosAddress"):
         multimem.enable_tp_qos(object())
