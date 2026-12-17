@@ -334,7 +334,12 @@ def test_registration_switch(monkeypatch):
 
 @pytest.mark.parametrize(
     "capability,override,expected",
-    [((9, 0), None, [4, 2]), ((10, 0), None, [2, 2]), ((9, 0), 1, [1, 1])],
+    [
+        ((9, 0), None, [4, 2]),
+        ((10, 0), None, [6, 2]),
+        ((10, 0), 4, [4, 4]),
+        ((9, 0), 1, [1, 1]),
+    ],
 )
 def test_queue_ctas_follow_communicator(monkeypatch, capability, override, expected):
     native = object.__new__(comm._NativeCollectives)
@@ -661,3 +666,18 @@ def test_full_iteration_uploads_once_before_first_replay(monkeypatch):
         run(model=object(), data_iterator=None, num_microbatches=1, seq_length=32, forward_only=False)
     assert calls == ["warmup", "capture", "replay", "replay"]
     assert wrapper.active_plan_storage is None
+
+
+def test_six_ctas_only_for_serial_multimem(monkeypatch):
+    lib = Mock()
+
+    def version(ptr):
+        ptr._obj.value = 23203
+        return 0
+
+    lib.ncclGetVersion.side_effect = version
+    monkeypatch.setattr(comm, "_loaded_nccl", lambda: lib)
+    monkeypatch.setenv("NCCL_SYM_CTAS", "6")
+    assert comm._NativeCollectives(persistent=True, launch_first=False).ctas == 6
+    with pytest.raises(ValueError, match="four CTAs per direction"):
+        comm._NativeCollectives(persistent=True, launch_first=False, overlap=True)

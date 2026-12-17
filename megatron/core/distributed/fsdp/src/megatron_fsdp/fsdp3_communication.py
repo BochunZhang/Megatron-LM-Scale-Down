@@ -83,8 +83,8 @@ class _NativeCollectives:
         lib = self.lib = _loaded_nccl()
         override = os.environ.get("NCCL_SYM_CTAS") if persistent else None
         self.ctas = int(override) if override is not None else None
-        if self.ctas is not None and self.ctas not in (1, 2, 4, 8):
-            raise ValueError("Persistent FSDP3 requires NCCL_SYM_CTAS in {1, 2, 4, 8}")
+        if self.ctas is not None and self.ctas not in (1, 2, 4, 6, 8):
+            raise ValueError("Persistent FSDP3 requires NCCL_SYM_CTAS in {1, 2, 4, 6, 8}")
         version = ct.c_int()
         if lib.ncclGetVersion(ct.byref(version)) or version.value < 23200:
             raise RuntimeError("FSDP3 launch events require NCCL 2.32 or newer")
@@ -106,7 +106,7 @@ class _NativeCollectives:
                 ag_cycles=int(os.environ.get("NCCL_SYM_AG_STMC_PAUSE_CYCLES", "0")),
                 rs_cycles=int(os.environ.get("NCCL_SYM_RS_LDMC_PAUSE_CYCLES", "0")),
             )
-            if overlap and self.ctas == 8:
+            if overlap and self.ctas in (6, 8):
                 raise ValueError("AG/RS overlap supports up to four CTAs per direction")
             bind_multimem(lib, self.options)
             if qos:
@@ -132,11 +132,14 @@ class _NativeCollectives:
         # independent four-rank FSDP groups. Preserve explicit tuning overrides.
         ctas = self.ctas
         if ctas is None:
-            hopper_dp4 = group.size() == 4 and torch.cuda.get_device_capability(stream.device) == (
-                9,
-                0,
-            )
-            ctas = 4 if hopper_dp4 else 2
+            ctas = 2
+            if group.size() == 4:
+                capability = torch.cuda.get_device_capability(stream.device)
+                if capability == (9, 0):
+                    ctas = 4
+                elif capability == (10, 0) and not self.options.overlap:
+                    # One serial grid for both STMC (4) and LDMC (6).
+                    ctas = 6
         if self.plan_entry_size:
             from megatron.core.full_cuda_graph import FullCudaGraphWrapper
 
