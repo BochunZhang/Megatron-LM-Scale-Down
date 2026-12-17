@@ -135,43 +135,6 @@ class StaticBufferLoader:
         return StaticBufferLoader.static_buffers[stage][microbatch]
 
 
-class _GraphPlanStorage:
-    """Size static metadata during warmup, then encode actual graph tensor addresses."""
-
-    def __init__(self, graph=None, capacity=0):
-        self.used = 0
-        self.graph = graph
-        self.capacity = capacity
-        self.streams = set()
-        if graph is not None and capacity:
-            # Allocate outside the graph pool. Earlier operations in a replay must
-            # never reuse the bytes holding descriptors for a later operation.
-            self.host = torch.empty(capacity, dtype=torch.uint8, pin_memory=True)
-            self.device = torch.empty(capacity, dtype=torch.uint8, device="cuda")
-            graph._fsdp_plan_storage = self.device
-
-    def reserve(self, size, stream):
-        """Return disjoint host/device addresses, or just count bytes during warmup."""
-        offset = self.used
-        self.used += size
-        if self.graph is None:
-            return None
-        if self.used > self.capacity:
-            raise RuntimeError("FSDP Plan exceeds warmup size. Warm up after symmetric registration.")
-        self.streams.add(stream)
-        return self.host.data_ptr() + offset, self.device.data_ptr() + offset
-
-    def join(self):
-        """Rejoin all participating communication streams before ending capture."""
-        for stream in self.streams:
-            torch.cuda.current_stream().wait_stream(stream)
-
-    def upload(self):
-        """Publish once outside capture, before any replay."""
-        if self.used:
-            self.device[: self.used].copy_(self.host[: self.used])
-
-
 class FullCudaGraphWrapper:
     """Wrapper class to enable FullIterationCUDAgraph."""
 
@@ -179,12 +142,9 @@ class FullCudaGraphWrapper:
     cuda_graph = {'training': None, 'validation': None}
     result = {'training': None, 'validation': None}
 
-    active_plan_storage = None
-
     def __init__(self, forward_backward_func, cuda_graph_warmup_steps=1, use_single_mempool=False):
         self.forward_backward_func = forward_backward_func
         self.static_loader = StaticBufferLoader()
-        self._plan_bytes = {}
         self.cuda_graph_warmup_steps = cuda_graph_warmup_steps
         self.use_single_mempool = use_single_mempool
 
@@ -220,16 +180,6 @@ class FullCudaGraphWrapper:
                 else:
                     data_list.append(None)
         return data_list
-
-    def _run_with_plans(self, storage, *args, **kwargs):
-        previous = FullCudaGraphWrapper.active_plan_storage
-        FullCudaGraphWrapper.active_plan_storage = storage
-        try:
-            result = self.forward_backward_func(*args, **kwargs)
-            storage.join()
-            return result
-        finally:
-            FullCudaGraphWrapper.active_plan_storage = previous
 
     def __call__(self, *args, **kwargs):
         assert len(args) == 0, 'forward_backward_func does not accept positional args'
@@ -272,9 +222,6 @@ class FullCudaGraphWrapper:
             for _, state in get_all_rng_states().items():
                 FullCudaGraphWrapper.cuda_graph[training_str].register_generator_state(state)
             torch.cuda.synchronize()
-            storage = _GraphPlanStorage(
-                FullCudaGraphWrapper.cuda_graph[training_str], self._plan_bytes.get(training_str, 0)
-            )
             capture_stream = get_shared_capture_stream()
             with torch.cuda.graph(
                 FullCudaGraphWrapper.cuda_graph[training_str],
@@ -282,17 +229,14 @@ class FullCudaGraphWrapper:
                 pool=get_graph_pool(self.use_single_mempool),
                 capture_error_mode="thread_local",
             ):
-                FullCudaGraphWrapper.result[training_str] = self._run_with_plans(
-                    storage, *args, **kwargs
+                FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(
+                    *args, **kwargs
                 )
-            storage.upload()
             torch.cuda.synchronize()
             torch.distributed.barrier()
             logger.info(f'CUDA graph capture done for {training_str}!!!')
         if FullCudaGraphWrapper.cuda_graph[training_str] is None:
-            storage = _GraphPlanStorage()
-            FullCudaGraphWrapper.result[training_str] = self._run_with_plans(storage, *args, **kwargs)
-            self._plan_bytes[training_str] = max(self._plan_bytes.get(training_str, 0), storage.used)
+            FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(*args, **kwargs)
         else:
             FullCudaGraphWrapper.cuda_graph[training_str].replay()
         self.next_iter(training_str)
