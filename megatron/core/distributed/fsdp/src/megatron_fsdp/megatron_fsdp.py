@@ -371,7 +371,7 @@ class MegatronFSDP(torch.nn.Module):
                 # when the parameter is created.
                 param.__fsdp_param__ = True
 
-        self._init_fsdp_param_and_grad_buffer()
+        self._init_fsdp_param_and_grad_buffer(has_expert_parameters=has_expert_parameters)
         self._register_fsdp_hooks(self.module)
         self.microbatch_count = 0
         self.is_param_fsdp_distributed = False
@@ -533,7 +533,7 @@ class MegatronFSDP(torch.nn.Module):
                 break
         return expert_params
 
-    def _init_fsdp_param_and_grad_buffer(self):
+    def _init_fsdp_param_and_grad_buffer(self, *, has_expert_parameters: bool) -> None:
         if self.calculate_per_token_loss:
             # We don't need to scale the gradients in this case.
             gradient_scaling_factor = None
@@ -541,10 +541,13 @@ class MegatronFSDP(torch.nn.Module):
         else:
             if self.ddp_config.average_in_collective:
                 gradient_scaling_factor = 1.0
-                expert_gradient_scaling_factor = (
-                    self.dist_index.get_dp_group(is_expert_parallel=True).size()
-                    / self.dist_index.get_dp_group().size()
-                )
+                # Dense modules have no expert buckets and may have no expert DP group.
+                expert_gradient_scaling_factor = None
+                if has_expert_parameters:
+                    expert_gradient_scaling_factor = (
+                        self.dist_index.get_dp_group(is_expert_parallel=True).size()
+                        / self.dist_index.get_dp_group().size()
+                    )
             else:
                 data_parallel_world_size = self.dist_index.get_dp_group().size()
                 gradient_scaling_factor = 1.0 / data_parallel_world_size

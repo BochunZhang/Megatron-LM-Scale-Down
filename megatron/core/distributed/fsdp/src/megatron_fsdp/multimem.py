@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import csv
 import ctypes as ct
+import json
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,7 +77,61 @@ class MultimemTask:
         )
 
 
-def bind_multimem(lib: ct.CDLL) -> None:
+@dataclass(frozen=True)
+class MultimemOptions:
+    """Runtime settings for one GPU. Cycles are independent per direction."""
+
+    overlap: bool = False
+    qos: bool = False
+    ag_cycles: int = 0
+    rs_cycles: int = 0
+
+    def __post_init__(self) -> None:
+        if not all(0 <= n <= 0xFFFFFFFF for n in (self.ag_cycles, self.rs_cycles)):
+            raise ValueError("Multimem pauses must fit unsigned 32-bit SM cycles")
+
+    @property
+    def extended(self) -> bool:
+        """Whether this request needs the extended NCCL producer API."""
+        return bool(self.overlap or self.qos or self.ag_cycles or self.rs_cycles)
+
+
+_qos_address: int | None = None
+_qos_start: tuple[int, ...] | None = None
+
+
+def enable_tp_qos(lib: ct.CDLL) -> None:
+    """Bind TE to the current CUDA device's NCCL-owned reference counter."""
+    global _qos_address
+    get_address = getattr(lib, "ncclMultimemQosAddress", None)
+    if get_address is None:
+        raise RuntimeError("TP QoS requires NCCL with ncclMultimemQosAddress")
+    from transformer_engine.common import _TE_LIB_CTYPES
+
+    register = getattr(_TE_LIB_CTYPES, "nvte_set_tp_qos_v1", None)
+    if register is None:
+        raise RuntimeError("TP QoS requires TE with nvte_set_tp_qos_v1")
+    get_address.argtypes, get_address.restype = [ct.POINTER(ct.c_void_p)], ct.c_int
+    register.argtypes, register.restype = [ct.c_void_p], ct.c_int
+    flag = ct.c_void_p()
+    if get_address(ct.byref(flag)) or not flag.value or register(flag):
+        raise RuntimeError("Cannot share NCCL TP QoS state with TE on this GPU")
+    _qos_address = flag.value
+
+
+def _read_qos() -> tuple[int, ...] | None:
+    # Bridge synchronizes before BOTH trace boundaries. No polling on the host.
+    if _qos_address is None:
+        return None
+    values = (ct.c_uint32 * 5)()
+    copy = ct.CDLL("libcuda.so.1").cuMemcpyDtoH_v2
+    copy.argtypes, copy.restype = [ct.c_void_p, ct.c_uint64, ct.c_size_t], ct.c_int
+    if copy(values, _qos_address, ct.sizeof(values)) or values[0] or values[1] != values[2]:
+        raise RuntimeError(f"Unbalanced TP QoS at capture boundary: {list(values)}")
+    return tuple(values)
+
+
+def bind_multimem(lib: ct.CDLL, options: MultimemOptions = MultimemOptions()) -> None:
     """Require the dynamic ABI. An older pair library must fail before training."""
     ptr, u32 = ct.c_void_p, ct.c_uint32
     specs = {
@@ -89,6 +144,8 @@ def bind_multimem(lib: ct.CDLL) -> None:
         "Query": [ptr, ct.POINTER(u32)],
         "Trace": [ptr, u32, ct.c_int, ct.POINTER(_Row)],
     }
+    if options.extended:
+        specs["StartEx"] = [*specs["Start"], u32, u32, u32, u32]
     for name, args in specs.items():
         fn = getattr(lib, "ncclMultimem" + name, None)
         if fn is None:
@@ -107,7 +164,8 @@ _capture: list | None = None
 
 def start_multimem_trace() -> None:
     """Begin a capture aligned to the Bridge cudaProfilerStart boundary."""
-    global _capture
+    global _capture, _qos_start
+    _qos_start = _read_qos()
     _capture = []
 
 
@@ -120,6 +178,13 @@ def stop_multimem_trace(directory: str) -> None:
     path = Path(directory)
     path.mkdir(parents=True, exist_ok=True)
     rank = dist.get_rank()
+    if _qos_start is not None:
+        end = _read_qos()
+        keys = ("active", "enters", "leaves", "ag_warp_holds", "rs_warp_holds")
+        counts = {k: (b - a) & 0xFFFFFFFF for k, a, b in zip(keys, _qos_start, end)}
+        (path / f"qos-{rank}.json").write_text(json.dumps(counts, indent=2) + "\n")
+        if not counts["enters"]:
+            raise RuntimeError("TE issued no TP QoS updates during profiling")
     with (path / f"rank-{rank}.csv").open("x", newline="") as output:
         writer = csv.writer(output)
         writer.writerow(
@@ -150,7 +215,8 @@ def stop_multimem_trace(directory: str) -> None:
                             uuid,
                             launch,
                             rank,
-                            cta,
+                            cta
+                            + (batch.ctas if batch.rs_prefix and ticket > batch.rs_prefix else 0),
                             ticket,
                             row.sm,
                             name,
@@ -166,7 +232,17 @@ def stop_multimem_trace(directory: str) -> None:
 class MultimemQueue:
     """One FIFO per contiguous communicator run. Close it before the hook returns."""
 
-    def __init__(self, lib: ct.CDLL, ctas: int, capacity: int, device: torch.device) -> None:
+    def __init__(
+        self,
+        lib: ct.CDLL,
+        ctas: int,
+        capacity: int,
+        device: torch.device,
+        *,
+        options: MultimemOptions = MultimemOptions(),
+    ) -> None:
+        self.options = options
+        self.rs_prefix = 0
         while _inflight and all(event.query() for event in _inflight[0][1]):
             _inflight.popleft()
         self.lib = lib
@@ -200,17 +276,47 @@ class MultimemQueue:
                 )
                 self.labels.append((name, desc.dtype, desc.op, task.label))
         ticket = ct.c_uint32()
-        self.check(
-            self.lib.ncclMultimemStart(
-                self.ptr,
-                self.capacity,
-                comm,
-                None,
-                self.ctas,
-                stream.cuda_stream,
-                started.cuda_event,
-            )
+        options = self.options
+        if options.overlap:
+            nr = sum(desc.kind for desc in descs)
+            if 0 < nr < len(descs):
+                if self.ctas > 4:
+                    raise ValueError("AG/RS overlap needs at most four CTAs per direction")
+                if any(desc.kind != (i < nr) for i, desc in enumerate(descs)):
+                    raise ValueError("Expected an RS prefix followed by AGs")
+
+                # The two directions may run concurrently only on independent buffers.
+                def spans(entries):
+                    for task in entries:
+                        for buf in (task.send, task.recv):
+                            addr = buf.data_ptr()
+                            yield addr, addr + buf.numel() * buf.element_size()
+
+                rs, ag = list(spans(tasks[:nr])), list(spans(tasks[nr:]))
+                if any(a < d and c < b for a, b in rs for c, d in ag):
+                    raise ValueError("Overlapping FSDP3 RS and AG buffers cannot run concurrently")
+                self.rs_prefix = nr
+        args = (
+            self.ptr,
+            self.capacity,
+            comm,
+            None,
+            self.ctas,
+            stream.cuda_stream,
+            started.cuda_event,
         )
+        if options.extended:
+            self.check(
+                self.lib.ncclMultimemStartEx(
+                    *args,
+                    self.rs_prefix,
+                    options.ag_cycles,
+                    options.rs_cycles,
+                    3 if options.qos else 0,
+                )
+            )
+        else:
+            self.check(self.lib.ncclMultimemStart(*args))
         try:
             # Never perform allocations, stream synchronizations or CUDA copies
             # between start and stop. Submit only publishes mapped host memory.

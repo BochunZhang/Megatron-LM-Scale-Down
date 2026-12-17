@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from .multimem import MultimemQueue, MultimemTask, bind_multimem
+from .multimem import MultimemOptions, MultimemQueue, MultimemTask, bind_multimem, enable_tp_qos
 
 
 class _CollConfig(ct.Structure):
@@ -66,10 +66,15 @@ def _loaded_nccl() -> ct.CDLL:
 class _NativeCollectives:
     """Borrow PyTorch communicators and their existing symmetric memory registrations."""
 
-    def __init__(self, *, persistent: bool, launch_first: bool) -> None:
+    options = MultimemOptions()
+
+    def __init__(
+        self, *, persistent: bool, launch_first: bool, overlap: bool = False, qos: bool = False
+    ) -> None:
         lib = self.lib = _loaded_nccl()
-        self.ctas = int(os.environ.get("NCCL_SYM_CTAS", "2")) if persistent else None
-        if persistent and self.ctas not in (1, 2, 4, 8):
+        override = os.environ.get("NCCL_SYM_CTAS") if persistent else None
+        self.ctas = int(override) if override is not None else None
+        if self.ctas is not None and self.ctas not in (1, 2, 4, 8):
             raise ValueError("Persistent FSDP3 requires NCCL_SYM_CTAS in {1, 2, 4, 8}")
         version = ct.c_int()
         if lib.ncclGetVersion(ct.byref(version)) or version.value < 23200:
@@ -86,7 +91,17 @@ class _NativeCollectives:
         lib.ncclAllGatherConfig.argtypes = [*ag, ptr, ptr, ct.POINTER(_CollConfig)]
         lib.ncclReduceScatterConfig.argtypes = [*rs, ptr, ptr, ct.POINTER(_CollConfig)]
         if persistent:
-            bind_multimem(lib)
+            self.options = MultimemOptions(
+                overlap=overlap,
+                qos=qos,
+                ag_cycles=int(os.environ.get("NCCL_SYM_AG_STMC_PAUSE_CYCLES", "0")),
+                rs_cycles=int(os.environ.get("NCCL_SYM_RS_LDMC_PAUSE_CYCLES", "0")),
+            )
+            if overlap and self.ctas == 8:
+                raise ValueError("AG/RS overlap supports up to four CTAs per direction")
+            bind_multimem(lib, self.options)
+            if qos:
+                enable_tp_qos(lib)
         self._comms = {}
 
     def _comm(self, group: dist.ProcessGroup, device: torch.device) -> int:
@@ -104,7 +119,16 @@ class _NativeCollectives:
 
     def enqueue(self, group, stream, event, tasks: list[MultimemTask]) -> MultimemQueue:
         """Start a dynamic queue for one ordered run of this communicator."""
-        queue = MultimemQueue(self.lib, self.ctas, len(tasks), stream.device)
+        # Size the grid for this communicator. Eight GPUs with TP=2 have two
+        # independent four-rank FSDP groups. Preserve explicit tuning overrides.
+        ctas = self.ctas
+        if ctas is None:
+            hopper_dp4 = group.size() == 4 and torch.cuda.get_device_capability(stream.device) == (
+                9,
+                0,
+            )
+            ctas = 4 if hopper_dp4 else 2
+        queue = MultimemQueue(self.lib, ctas, len(tasks), stream.device, options=self.options)
         queue.launch(self._comm(group, stream.device), group, stream, event, tasks)
         return queue
 
@@ -189,7 +213,12 @@ class FSDP3Communication:
             raise ValueError(
                 "Persistent RS/AG owns gradient accumulation order. Disable separate gather ordering."
             )
-        self.native = _NativeCollectives(persistent=self.persistent, launch_first=self.launch_first)
+        self.native = _NativeCollectives(
+            persistent=self.persistent,
+            launch_first=self.launch_first,
+            overlap=cfg.fsdp3_ag_rs_overlap,
+            qos=cfg.fsdp3_enable_qos_tensor_parallel_awareness,
+        )
         self.stream = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
         self.accumulation_stream = torch.cuda.Stream() if self.persistent else None
         self.started = None
