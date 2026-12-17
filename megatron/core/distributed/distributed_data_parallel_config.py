@@ -159,9 +159,25 @@ class DistributedDataParallelConfig:
     CG capture scope but is waited on during the capture scope.
     """
 
+    fsdp3_persistent_kernel_rs_ag: bool = False
+    """Queue FSDP-3 multimem tasks, issuing reductions before gathers and accumulating on RS completion."""
+
+    fsdp3_ag_rs_overlap: bool = False
+    """Give independent RS and AG tasks separate CTA cohorts in a persistent grid."""
+
+    fsdp3_enable_qos_tensor_parallel_awareness: bool = False
+    """Pause persistent multimem issue while TE TP Userbuffers communication is active."""
+
+    fsdp3_launch_comm_first: bool = False
+    """Wait for the FSDP-3 communication grid launch before submitting compute."""
+
     fsdp3_all_gather_after_previous_layer_gradient_accumulation: bool = False
     """Wait for the previous gradient accumulation before backward parameter all-gather
     when Megatron-FSDP-3 uses the same process group for all-gather and reduce-scatter."""
+
+    fsdp3_all_gather_before_previous_layer_gradient_accumulation: bool = False
+    """Defer the FSDP-3 gradient shard add until the next backward parameter all-gather
+    completes. Drain outstanding adds before recycling gradient buffers."""
 
     outer_dp_sharding_strategy: str = 'no_shard'
     """
@@ -274,6 +290,15 @@ class DistributedDataParallelConfig:
 
     def __post_init__(self):
         import os
+
+        if (
+            self.fsdp3_all_gather_before_previous_layer_gradient_accumulation
+            and self.fsdp3_all_gather_after_previous_layer_gradient_accumulation
+        ):
+            raise ValueError(
+                "fsdp3_all_gather_before_previous_layer_gradient_accumulation and "
+                "fsdp3_all_gather_after_previous_layer_gradient_accumulation are mutually exclusive."
+            )
 
         """Check the validity of the config."""
         if self.reuse_grad_buf_for_mxfp8_param_ag:

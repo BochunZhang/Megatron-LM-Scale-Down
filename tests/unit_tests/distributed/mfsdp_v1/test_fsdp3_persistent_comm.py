@@ -1,0 +1,663 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Test FSDP3 scheduling on real CPU tensors with simulated CUDA submissions."""
+
+import argparse
+import ctypes
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.distributed.fsdp.src.megatron_fsdp import (
+    distributed_data_parallel_config as config,
+)
+from megatron.core.distributed.fsdp.src.megatron_fsdp import fsdp3_communication as comm
+from megatron.core.distributed.fsdp.src.megatron_fsdp import megatron_fsdp as fsdp
+from megatron.core.distributed.fsdp.src.megatron_fsdp import multimem
+from megatron.core.distributed.fsdp.src.megatron_fsdp import param_and_grad_buffer as pipelines
+from megatron.training.arguments import _add_experimental_args
+
+
+def test_flags():
+    parser = _add_experimental_args(argparse.ArgumentParser())
+    for args in [
+        parser.parse_args([]),
+        DistributedDataParallelConfig(),
+        config.DistributedDataParallelConfig(),
+    ]:
+        assert args.fsdp3_persistent_kernel_rs_ag is False
+        assert args.fsdp3_launch_comm_first is False
+    args = parser.parse_args(["--fsdp3-persistent-kernel-rs-ag", "--fsdp3-launch-comm-first"])
+    assert args.fsdp3_persistent_kernel_rs_ag and args.fsdp3_launch_comm_first
+
+
+@pytest.mark.parametrize("has_experts", [False, True])
+def test_avg_buffer_initialization_without_unneeded_expert_group(monkeypatch, has_experts):
+    module = torch.nn.Linear(2, 2)
+    if has_experts:
+        module.weight.allreduce = False
+    model = Mock(
+        module=module,
+        calculate_per_token_loss=False,
+        cpu_offload_weight=False,
+        cpu_offload_grad=False,
+        data_parallel_sharding_strategy="optim_grads_params",
+        fsdp_unit_modules=[torch.nn.Linear],
+        bucket_size=None,
+        ddp_config=config.DistributedDataParallelConfig(average_in_collective=True),
+    )
+    expert_dp = SimpleNamespace(size=lambda: 2) if has_experts else None
+    dense_dp = SimpleNamespace(size=lambda: 4)
+    model.dist_index.get_dp_group.side_effect = lambda is_expert_parallel=False: (
+        expert_dp if is_expert_parallel else dense_dp
+    )
+    buffer = Mock()
+    monkeypatch.setattr(fsdp, "ParamAndGradBuffer", buffer)
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(fsdp, "GradReducePipeline", Mock())
+    monkeypatch.setattr(fsdp, "AllGatherPipeline", Mock())
+    monkeypatch.setattr(fsdp, "override_sharded_param_methods_with_safety_checks", Mock())
+    fsdp.MegatronFSDP._init_fsdp_param_and_grad_buffer(
+        model, has_expert_parameters=fsdp.MegatronFSDP._check_module_parameter_types(model)
+    )
+    assert buffer.call_args.kwargs["gradient_scaling_factor"] == 1.0
+    assert buffer.call_args.kwargs["expert_gradient_scaling_factor"] == (
+        0.5 if has_experts else None
+    )
+    if not has_experts:
+        model.dist_index.get_dp_group.assert_not_called()
+
+
+def _setup(monkeypatch, *, persistent=True, launch=True, split=False, average=False):
+    cfg = config.DistributedDataParallelConfig(
+        data_parallel_sharding_strategy="optim_grads_params",
+        fsdp3_persistent_kernel_rs_ag=persistent,
+        fsdp3_launch_comm_first=launch,
+        average_in_collective=average,
+    )
+    cfg.nccl_ub = True
+    cfg.fsdp_manual_registration = True
+    cfg.fsdp_double_buffer = True
+    cfg.gradient_reduce_div_fusion = True
+    pg, compute, stream = object(), Mock(), Mock()
+    timeline = []
+    stack = [compute]
+
+    @contextmanager
+    def use_stream(s):
+        stack.append(s)
+        try:
+            yield
+        finally:
+            stack.pop()
+
+    accum = Mock()
+    factory = Mock(side_effect=[stream, accum])
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, s: None)
+    factory.priority_range.return_value = (0, -1)
+    monkeypatch.setattr(torch.cuda, "Stream", factory)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stack[-1])
+    monkeypatch.setattr(torch.cuda, "stream", use_stream)
+    monkeypatch.setattr(torch.cuda.nvtx, "range", lambda name: nullcontext())
+    event = Mock()
+    monkeypatch.setattr(torch.cuda, "Event", Mock(return_value=event))
+    compute.wait_event.side_effect = lambda e: (
+        timeline.append("launch") if e is event else pytest.fail()
+    )
+    params = [torch.nn.Parameter(torch.ones(1)) for _ in range(4)]
+    grads = torch.full((4, 1), 3.0)
+    unreduced = torch.tensor([[2.0, 6.0]] * 4)
+    groups = []
+    for i, p in enumerate(params):
+        weight = SimpleNamespace(
+            bucket_index=SimpleNamespace(size=2),
+            cpu_offload=False,
+            data_parallel_group=object() if split else pg,
+            is_data_distributed=True,
+            fetch_bucket=Mock(return_value=SimpleNamespace(data=torch.zeros(2))),
+            get_shard_from_local_buffer=Mock(return_value=torch.ones(1)),
+        )
+        grad = SimpleNamespace(
+            bucket_id=i,
+            bucket_index=SimpleNamespace(size=2),
+            data_parallel_group=pg,
+            is_data_distributed=True,
+            gradient_scaling_factor=0.5,
+            cpu_offload=False,
+            fetch_bucket=Mock(return_value=SimpleNamespace(data=unreduced[i])),
+            get_shard_from_bucket=lambda b: b.data[:1],
+            get_shard_from_local_buffer=Mock(return_value=grads[i]),
+            free_bucket_storage=Mock(),
+            reset_param_main_grad=Mock(),
+        )
+        groups.append(
+            SimpleNamespace(
+                fsdp_unit_id=i,
+                params=[p],
+                requires_grad=True,
+                nvtx_label=f"L{i}",
+                main_grad_buffer=grad,
+                model_weight_buffer=weight,
+                transpose_weight_buffer=None,
+                hsdp_comm_gbuf=None,
+                is_expert_param=False,
+            )
+        )
+    buf = SimpleNamespace(
+        ddp_config=cfg,
+        already_registered=True,
+        nvme=None,
+        main_grad_alloc=None,
+        mp_policy=SimpleNamespace(grad_comm_dtype=None),
+        copy_scheduler=None,
+        dist_index=SimpleNamespace(use_hybrid_fsdp=False, get_reduce_scatter_group=lambda _: None),
+        grad_accumulation_events={},
+        parameter_groups=groups,
+        num_buckets=4,
+        double_buf_units=set(range(4)),
+        param_to_name={p: f"layer{i}.weight" for i, p in enumerate(params)},
+        param_to_param_group={p: i for i, p in enumerate(params)},
+        bucket_to_bucket_group={i: [i] for i in range(4)},
+    )
+
+    def submit(group, current, started, *, ag=None, rs=None):
+        assert current is stream and stack[-1] is stream
+        assert started is (event if launch else None)
+        if ag is not None:
+            ag[1].fill_(5)
+        if rs is not None:
+            source, output, op = rs
+            assert op == torch.distributed.ReduceOp.SUM
+            assert source.tolist() == [1.0, 3.0]
+            output.copy_(source.sum().reshape(1))
+        timeline.append("rs" if rs else "ag")
+
+    def enqueue(group, current, started, tasks):
+        assert current is stream and stack[-1] is stream and started is event
+        timeline.append("start")
+        for task in tasks:
+            if task.op is not None:
+                assert group is pg and task.send.data_ptr() != task.recv.data_ptr()
+                if average:
+                    assert task.op == torch.distributed.ReduceOp.AVG
+                    assert task.send.tolist() == [2.0, 6.0]
+                    task.recv.copy_(task.send.mean().reshape(1))
+                else:
+                    assert task.op == torch.distributed.ReduceOp.SUM
+                    assert task.send.tolist() == [1.0, 3.0]
+                    task.recv.copy_(task.send.sum().reshape(1))
+                timeline.append("rs")
+            else:
+                task.recv.fill_(5)
+                timeline.append("ag")
+        timeline.append("stop")
+        queue = Mock()
+        queue.finished.wait.side_effect = lambda: timeline.append("wait")
+
+        def wait(ticket, waiter):
+            assert waiter is accum and stack[-1] is accum
+            assert tasks[ticket - 1].op is not None
+            timeline.append(("ticket", ticket))
+
+        queue.wait.side_effect = wait
+        return queue
+
+    native = SimpleNamespace(launch=submit, enqueue=enqueue)
+    monkeypatch.setattr(comm, "_NativeCollectives", Mock(return_value=native))
+
+    def record():
+        assert stack[-1] in (stream, accum)
+        e = Mock()
+        e.wait.side_effect = lambda: timeline.append("wait")
+        timeline.append(("add" if stack[-1] is accum else "done", grads[2].item()))
+        return e
+
+    stream.record_event.side_effect = accum.record_event.side_effect = record
+    reducer = pipelines.GradReducePipeline(buf, rs_stream=Mock())
+    gather = pipelines.AllGatherPipeline(buf, ag_stream=Mock())
+    return reducer, gather, params, grads, timeline
+
+
+def _prefetch(gather, params):
+    gather.bucket_status[(1, False)] = pipelines.BucketStatus.READY_TO_USE
+    gather.all_gather_params(
+        [params[1]],
+        bwd=True,
+        prefetch=True,
+        prefetch_order=pipelines.PrefetchOrder.BACKWARD_PASS_ORDER,
+        suggested_AG_prefetch_size=2,
+    )
+
+
+@pytest.mark.parametrize("launch", [False, True])
+@pytest.mark.parametrize("average", [False, True])
+def test_queue_keeps_independent_completion_and_accumulation(monkeypatch, launch, average):
+    reducer, gather, params, grads, log = _setup(monkeypatch, launch=launch, average=average)
+    reducer.reduce_gradients([params[2]])
+    assert not log
+    _prefetch(gather, params)
+    assert log == ["start", "rs", "ag", "stop"] + (["launch"] if launch else []) + [
+        ("ticket", 1),
+        ("add", 7),
+    ]
+    assert gather.bucket_status[(0, False)] == pipelines.BucketStatus.COMMUNICATING
+    gather.wait_bucket_ready(0, True)
+    assert log[-1] == "wait"
+    assert gather.bucket_status[(0, False)] == pipelines.BucketStatus.READY_TO_USE
+    reducer.reset()
+    assert log.count("start") == 1 and not reducer.buffer.fsdp3_comm.pending
+    assert grads[2].item() == 7
+
+
+@pytest.mark.parametrize("reason", ["no_prefetch", "demand", "forward", "split", "tail", "evict"])
+def test_unpaired_reduction_drains_once(monkeypatch, reason):
+    reducer, gather, params, grads, log = _setup(monkeypatch, split=reason == "split")
+    reducer.reduce_gradients([params[2]])
+    if reason == "no_prefetch":
+        gather.bucket_status[(1, False)] = pipelines.BucketStatus.READY_TO_USE
+        gather.all_gather_params([params[1]], bwd=True)
+    elif reason in ("demand", "forward"):
+        gather.all_gather_params([params[1]], bwd=reason == "demand")
+    elif reason == "split":
+        _prefetch(gather, params)
+    elif reason == "evict":
+        reducer.wait_for_previous_grad_reduce(0)
+    if reason != "tail" and reason != "forward":
+        assert grads[2].item() == 7
+    reducer.reset()
+    assert log.count("rs") == log.count(("ticket", 1)) == log.count("launch") == 1
+    assert log.count("start") == log.count("stop") == (2 if reason == "split" else 1)
+    assert grads[2].item() == 7 and not reducer.buffer.fsdp3_comm.pending
+
+
+@pytest.mark.parametrize("persistent,registered", [(False, True), (True, False)])
+def test_launch_only_or_manual_registration_warmup(monkeypatch, persistent, registered):
+    reducer, gather, params, grads, log = _setup(monkeypatch, persistent=persistent)
+    reducer.buffer.already_registered = registered
+    reducer.reduce_gradients([params[2]])
+    _prefetch(gather, params)
+    assert log.count("rs") == log.count("ag") == 1
+    assert "start" not in log and log.count("launch") == 2
+    assert grads[2].item() == 7
+    reducer.reset()
+
+
+def test_mixed_session_waits_only_for_rs_tickets(monkeypatch):
+    reducer, gather, params, grads, log = _setup(monkeypatch)
+    reducer.reduce_gradients([params[2], params[3]])
+    scheduler = gather.buffer.fsdp3_comm
+    scheduler.gather(gather, [0, 1], set(), bwd=True)
+    assert log == [
+        "start",
+        "rs",
+        "rs",
+        "ag",
+        "ag",
+        "stop",
+        "launch",
+        ("ticket", 1),
+        ("add", 7),
+        ("ticket", 2),
+        ("add", 7),
+    ]
+    assert grads.tolist() == [[3], [3], [7], [7]]
+    for i in (0, 1):
+        gather.wait_bucket_ready(i, True)
+    assert log[-2:] == ["wait", "wait"]
+    reducer.reset()
+    assert log.count("wait") == 4
+
+
+@pytest.mark.parametrize("bwd", [False, True])
+def test_ag_only_hook_starts_one_grid(monkeypatch, bwd):
+    _, gather, _, _, log = _setup(monkeypatch)
+    scheduler = gather.buffer.fsdp3_comm
+    scheduler.gather(gather, [0, 1], {0}, bwd=bwd)
+    scheduler.gather(gather, [2], set(), bwd=bwd)
+    assert log == ["start", "ag", "ag", "stop", "launch", "start", "ag", "stop", "launch"]
+    for i in range(3):
+        gather.wait_bucket_ready(i, bwd)
+    assert log[-3:] == ["wait"] * 3
+
+
+def test_registration_switch(monkeypatch):
+    reducer, gather, _, _, _ = _setup(monkeypatch, launch=False)
+    reducer.buffer.already_registered = False
+    assert not gather.buffer.fsdp3_comm.active
+    reducer.buffer.already_registered = True
+    assert gather.buffer.fsdp3_comm.active and gather.buffer.fsdp3_comm.can_fuse
+
+
+@pytest.mark.parametrize(
+    "capability,override,expected",
+    [((9, 0), None, [4, 2]), ((10, 0), None, [2, 2]), ((9, 0), 1, [1, 1])],
+)
+def test_queue_ctas_follow_communicator(monkeypatch, capability, override, expected):
+    native = object.__new__(comm._NativeCollectives)
+    native.lib, native.ctas, native._comm = Mock(), override, Mock(return_value=17)
+    stream = SimpleNamespace(device="cuda:0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    factory = Mock()
+    monkeypatch.setattr(comm, "MultimemQueue", factory)
+    for size in (4, 8):
+        group = Mock()
+        group.size.return_value = size
+        native.enqueue(group, stream, Mock(), [Mock()])
+    assert [call.args[1] for call in factory.call_args_list] == expected
+
+
+def test_native_buffers_and_events():
+    def tensor(addr, count, dtype):
+        return SimpleNamespace(
+            data_ptr=lambda: addr,
+            device="cuda:0",
+            dtype=dtype,
+            is_contiguous=lambda: True,
+            record_stream=Mock(),
+            numel=lambda: count,
+            element_size=lambda: dtype.itemsize,
+        )
+
+    native = object.__new__(comm._NativeCollectives)
+    native.ctas = 2
+    native.lib = Mock()
+    native.lib.ncclAllGatherConfig.return_value = 0
+    native.lib.ncclReduceScatterConfig.return_value = 0
+    native._comm = Mock(return_value=17)
+    group = SimpleNamespace(size=lambda: 4)
+    args = group, SimpleNamespace(device="cuda:0", cuda_stream=50), SimpleNamespace(cuda_event=54)
+    ag = tensor(1, 128, torch.uint8), tensor(2, 512, torch.uint8)
+    rs = tensor(3, 256, torch.float32), tensor(4, 64, torch.float32), torch.distributed.ReduceOp.SUM
+    with pytest.raises(ValueError, match="standalone"):
+        native.launch(*args, ag=ag, rs=rs)
+    for send, recv, op, expected in (
+        (*ag, None, (128, 1, 0, 0)),
+        (*rs, (64, 7, 0, 1)),
+        (
+            tensor(9, 256, torch.bfloat16),
+            tensor(10, 64, torch.bfloat16),
+            torch.distributed.ReduceOp.AVG,
+            (64, 9, 4, 1),
+        ),
+        (tensor(5, 128, torch.bfloat16), tensor(6, 512, torch.bfloat16), None, (128, 9, 0, 0)),
+        (
+            tensor(7, 256, torch.float16),
+            tensor(8, 64, torch.float16),
+            torch.distributed.ReduceOp.MAX,
+            (64, 6, 2, 1),
+        ),
+    ):
+        desc = multimem.MultimemTask(send, recv, op, "test").descriptor(group, args[1])
+        assert (desc.count, desc.dtype, desc.op, desc.kind) == expected
+        for buf in (send, recv):
+            buf.record_stream.assert_called_once_with(args[1])
+    native.launch(*args, ag=ag)
+    native.launch(*args, rs=rs)
+    for fn in [native.lib.ncclAllGatherConfig, native.lib.ncclReduceScatterConfig]:
+        cfg = ctypes.cast(fn.call_args.args[-1], ctypes.POINTER(comm._CollConfig)).contents
+        assert cfg.launchCompletionEvent == 54 and cfg.magic == 0xCAFEBEEF
+
+
+def test_wrong_nccl_rejected(monkeypatch):
+    lib = Mock(
+        spec=[
+            "ncclGetVersion",
+            "ncclGetErrorString",
+            "ncclAllGatherConfig",
+            "ncclReduceScatterConfig",
+        ]
+    )
+
+    def version(ptr):
+        ctypes.cast(ptr, ctypes.POINTER(ctypes.c_int))[0] = 23203
+        return 0
+
+    lib.ncclGetVersion.side_effect = version
+    monkeypatch.setattr(comm, "_loaded_nccl", lambda: lib)
+    with pytest.raises(RuntimeError, match="persistent-multimem-ag-rs"):
+        comm._NativeCollectives(persistent=True, launch_first=False)
+
+
+@pytest.mark.parametrize("fail", ["preflight", "submit", None])
+def test_queue_closes_only_after_successful_start(monkeypatch, fail):
+    lib, stream, event = Mock(), Mock(), Mock()
+    lib.ncclMultimemQueueSize.return_value = 1024
+    lib.ncclMultimemCheck.return_value = int(fail == "preflight")
+    lib.ncclMultimemStart.return_value = lib.ncclMultimemStop.return_value = 0
+    task = Mock()
+    task.descriptor.return_value = multimem._Descriptor()
+    monkeypatch.setattr(multimem, "_inflight", [])
+    monkeypatch.setattr(torch, "empty", Mock(return_value=Mock(data_ptr=lambda: 4096)))
+    queue = multimem.MultimemQueue(lib, 2, 2, stream.device)
+
+    def submit(ptr, desc, ticket):
+        assert ptr == 4096
+        ticket._obj.value += 1
+        return int(fail == "submit")
+
+    lib.ncclMultimemSubmit.side_effect = submit
+    with pytest.raises(RuntimeError) if fail else nullcontext():
+        queue.launch(1, object(), stream, event, [task, task])
+    assert (
+        lib.ncclMultimemStart.call_count
+        == lib.ncclMultimemStop.call_count
+        == int(fail != "preflight")
+    )
+    assert len(multimem._inflight) == int(fail != "preflight")
+    if not fail:
+        assert lib.ncclMultimemSubmit.call_count == 2
+        assert [call[0] for call in lib.method_calls][-4:] == [
+            "ncclMultimemStart",
+            "ncclMultimemSubmit",
+            "ncclMultimemSubmit",
+            "ncclMultimemStop",
+        ]
+
+
+def test_trace_retains_storage_and_records_device_function_names(monkeypatch, tmp_path):
+    lib, stream, started = Mock(), Mock(), Mock()
+    lib.ncclMultimemQueueSize.return_value = 1024
+    lib.ncclMultimemStart.return_value = lib.ncclMultimemCheck.return_value = 0
+    lib.ncclMultimemStop.return_value = 0
+    monkeypatch.setattr(multimem, "_inflight", [])
+    monkeypatch.setattr(multimem, "_capture", None)
+    monkeypatch.setattr(torch, "empty", Mock(return_value=Mock(data_ptr=lambda: 4096)))
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(uuid="GPU-abc")
+    )
+    queue = multimem.MultimemQueue(lib, 2, 2, stream.device)
+    rs, ag = Mock(label="L7"), Mock(label="L5")
+    rs.descriptor.return_value = multimem._Descriptor(1, 2, 100, 9, 0, 1)
+    ag.descriptor.return_value = multimem._Descriptor(3, 4, 100, 1, 0, 0)
+
+    def submit(ptr, desc, ticket):
+        ticket._obj.value += 1
+        return 0
+
+    def trace(ptr, ticket, cta, row):
+        assert ptr == 4096 and queue.finished.synchronize.called
+        row._obj.start = ticket * 100 + cta
+        row._obj.end = ticket * 100 + cta + 10
+        row._obj.ticket = ticket
+        row._obj.sm = 10 + cta
+        return 0
+
+    lib.ncclMultimemSubmit.side_effect = submit
+    lib.ncclMultimemTrace.side_effect = trace
+    multimem.start_multimem_trace()
+    queue.launch(1, object(), stream, started, [rs, ag])
+    add_done = Mock()
+    queue.retain_until(add_done)
+    assert multimem._inflight[0][1] == [queue.finished, add_done]
+    multimem.stop_multimem_trace(str(tmp_path))
+    rows = (tmp_path / "rank-0.csv").read_text().splitlines()
+    assert len(rows) == 5
+    assert rows[1] == "abc,0,0,0,1,10,ncclSymkRun_ReduceScatter_LDMC,9,0,100,110,L7"
+    assert rows[4] == "abc,0,0,1,2,11,ncclSymkRun_AllGather_STMC,1,0,201,211,L5"
+    assert multimem._capture is None
+
+
+@pytest.mark.parametrize(
+    "ag_pause,rs_pause,qos", [(0, 0, False), (32, 64, False), (0, 0, True), (128, 0, True)]
+)
+def test_dual_grid_submission(monkeypatch, ag_pause, rs_pause, qos):
+    lib, stream, event = Mock(), Mock(), Mock()
+    lib.ncclMultimemQueueSize.return_value = 2048
+    lib.ncclMultimemCheck.return_value = lib.ncclMultimemStartEx.return_value = 0
+    lib.ncclMultimemStop.return_value = 0
+    monkeypatch.setattr(multimem, "_inflight", multimem.deque())
+    monkeypatch.setattr(torch, "empty", Mock(return_value=Mock(data_ptr=lambda: 4096)))
+    options = multimem.MultimemOptions(
+        overlap=True, qos=qos, ag_cycles=ag_pause, rs_cycles=rs_pause
+    )
+    queue = multimem.MultimemQueue(lib, 4, 3, stream.device, options=options)
+    tasks = []
+    for i, kind in enumerate([1, 1, 0]):
+        task = Mock()
+        task.descriptor.return_value = multimem._Descriptor(1, 2, 64, 9, 0, kind)
+        for j, buf in enumerate((task.send, task.recv)):
+            buf.data_ptr.return_value = 1024 * (2 * i + j + 1)
+            buf.numel.return_value = 64
+            buf.element_size.return_value = 2
+        tasks.append(task)
+
+    def publish(ptr, desc, ticket):
+        ticket._obj.value += 1
+        return 0
+
+    lib.ncclMultimemSubmit.side_effect = publish
+    queue.launch(1, object(), stream, event, tasks)
+    assert lib.ncclMultimemStartEx.call_args.args[-4:] == (2, ag_pause, rs_pause, 3 if qos else 0)
+    lib.ncclMultimemStart.assert_not_called()
+    assert queue.rs_prefix == 2
+    tasks[2].recv = tasks[0].send
+    with pytest.raises(ValueError, match="buffers"):
+        multimem.MultimemQueue(lib, 4, 3, stream.device, options=options).launch(
+            1, object(), stream, event, tasks
+        )
+    assert lib.ncclMultimemStartEx.call_count == 1
+
+
+def test_qos_requires_supported_nccl_and_balanced_references(monkeypatch):
+    with pytest.raises(RuntimeError, match="ncclMultimemQosAddress"):
+        multimem.enable_tp_qos(object())
+    with pytest.raises(ValueError, match="32-bit"):
+        multimem.MultimemOptions(ag_cycles=2**32)
+    monkeypatch.setattr(multimem, "_qos_address", 1)
+    driver = Mock()
+
+    def read(values, address, size):
+        values[0] = values[1] = 1
+        return 0
+
+    driver.cuMemcpyDtoH_v2.side_effect = read
+    monkeypatch.setattr(multimem.ct, "CDLL", lambda _: driver)
+    with pytest.raises(RuntimeError, match="Unbalanced"):
+        multimem._read_qos()
+
+
+def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch):
+    from megatron.core.full_cuda_graph import FullCudaGraphWrapper, _GraphPlanStorage
+
+    lib = Mock()
+    lib.ncclMultimemPlanEntrySize.return_value = 128
+    lib.ncclMultimemPlanRecord.return_value = 0
+    native = comm._NativeCollectives.__new__(comm._NativeCollectives)
+    native.lib = lib
+    native.ctas = 2
+    native.options = multimem.MultimemOptions(overlap=True, qos=True, ag_cycles=16, rs_cycles=32)
+    native.plan_entry_size = multimem.bind_multimem_plan(lib)
+    native._comm = Mock(return_value=123)
+    stream, accumulation, root = Mock(), Mock(), Mock()
+    stream.cuda_stream = 77
+    warmup = _GraphPlanStorage()
+    assert warmup.reserve(256, stream) is None
+    graph = SimpleNamespace()
+    host, device = torch.zeros(256, dtype=torch.uint8), torch.zeros(256, dtype=torch.uint8)
+    monkeypatch.setattr(torch, "empty", Mock(side_effect=[host, device]))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: root)
+    storage = _GraphPlanStorage(graph, warmup.used)
+    monkeypatch.setattr(FullCudaGraphWrapper, "active_plan_storage", storage)
+    tasks = []
+    for i, kind in enumerate((1, 0)):
+        task = Mock()
+        for j, tensor in enumerate((task.send, task.recv)):
+            tensor.data_ptr.return_value = 4096 * (2 * i + j + 1)
+            tensor.numel.return_value = 64
+            tensor.element_size.return_value = 2
+        task.descriptor.return_value = multimem._Descriptor(
+            task.send.data_ptr(), task.recv.data_ptr(), 64, 9, 0, kind
+        )
+        tasks.append(task)
+    batch = native.enqueue(object(), stream, None, tasks)
+    args = lib.ncclMultimemPlanRecord.call_args.args
+    assert args[:4] == (123, None, 2, 1)
+    assert args[5:] == (2, host.data_ptr(), device.data_ptr(), 256, 77)
+    assert [(t.task.recv, t.pause_cycles, t.qos) for t in args[4]] == [
+        (8192, 32, 1),
+        (16384, 16, 1),
+    ]
+    lib.ncclMultimemStartEx.assert_not_called()
+    batch.wait(1, accumulation)
+    accumulation.wait_event.assert_called_once_with(batch.finished)
+    storage.join()
+    assert {call.args[0] for call in root.wait_stream.call_args_list} == {stream, accumulation}
+    host.fill_(42)
+    storage.upload()
+    assert graph._fsdp_plan_storage is device
+    assert torch.equal(device, host)
+    with pytest.raises(RuntimeError, match="exceeds warmup"):
+        storage.reserve(1, stream)
+
+
+def test_graph_plan_requires_new_abi():
+    with pytest.raises(RuntimeError, match="Plan library"):
+        multimem.bind_multimem_plan(Mock(spec=["ncclMultimemStart"]))
+
+
+def test_full_iteration_uploads_once_before_first_replay(monkeypatch):
+    from megatron.core import full_cuda_graph as cg
+
+    wrapper = cg.FullCudaGraphWrapper
+    monkeypatch.setattr(wrapper, "cuda_graph", {"training": None})
+    monkeypatch.setattr(wrapper, "curr_iteration", {"training": 0})
+    monkeypatch.setattr(wrapper, "result", {"training": None})
+    monkeypatch.setattr(cg, "StaticBufferLoader", Mock())
+    monkeypatch.setattr(cg, "get_all_rng_states", lambda: {})
+    monkeypatch.setattr(cg, "get_shared_capture_stream", Mock())
+    monkeypatch.setattr(cg, "get_graph_pool", Mock())
+    monkeypatch.setattr(torch.distributed, "barrier", Mock())
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: nullcontext())
+    graph = Mock()
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
+    host, device = torch.zeros(128, dtype=torch.uint8), torch.zeros(128, dtype=torch.uint8)
+    monkeypatch.setattr(torch, "empty", Mock(side_effect=[host, device]))
+    calls = []
+
+    def step(**kwargs):
+        storage = wrapper.active_plan_storage
+        addresses = storage.reserve(128, 1)
+        if addresses is None:
+            calls.append("warmup")
+        else:
+            calls.append("capture")
+            host.fill_(17)
+
+    def replay():
+        assert device[0].item() == 17
+        host.zero_()
+        calls.append("replay")
+
+    graph.replay.side_effect = replay
+    run = wrapper(step, cuda_graph_warmup_steps=1)
+    for _ in range(3):
+        run(model=object(), data_iterator=None, num_microbatches=1, seq_length=32, forward_only=False)
+    assert calls == ["warmup", "capture", "replay", "replay"]
+    assert wrapper.active_plan_storage is None

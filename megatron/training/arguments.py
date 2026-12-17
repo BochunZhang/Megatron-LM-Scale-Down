@@ -1105,6 +1105,19 @@ def validate_args(args, defaults={}):
         if "optimizer" in args.fsdp_cpu_offload and args.use_precision_aware_optimizer:
             raise ValueError("Megatron-FSDP optimizer offload requires MCore-owned main weights.")
 
+    if args.fsdp3_ag_rs_overlap or args.fsdp3_enable_qos_tensor_parallel_awareness:
+        args.fsdp3_persistent_kernel_rs_ag = True
+    if args.fsdp3_enable_qos_tensor_parallel_awareness and (
+        args.tensor_model_parallel_size < 2 or not args.tp_comm_overlap or not args.sequence_parallel
+    ):
+        raise ValueError("FSDP3 TP QoS requires TP > 1, sequence parallelism and TP overlap.")
+
+    if args.fsdp3_persistent_kernel_rs_ag or args.fsdp3_launch_comm_first:
+        if not args.use_megatron_fsdp or args.data_parallel_sharding_strategy != "optim_grads_params":
+            raise ValueError("FSDP3 communication flags require Megatron FSDP with optim_grads_params.")
+        if args.fsdp3_persistent_kernel_rs_ag and args.fsdp3_all_gather_after_previous_layer_gradient_accumulation:
+            raise ValueError("Persistent RS/AG cannot gather after gradient accumulation.")
+
     if args.use_megatron_fsdp:
         # NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
         #       Please use `use_megatron_fsdp` instead, as all functionality will be migrated there.
@@ -1154,6 +1167,9 @@ def validate_args(args, defaults={}):
         assert args.ckpt_format == "fsdp_dtensor", \
             "Megatron-FSDP requires the `fsdp_dtensor` checkpointing format."
 
+        if args.fsdp3_persistent_kernel_rs_ag:
+            args.nccl_ub = True
+            args.disable_symmetric_registration = False
         if args.nccl_ub:
             # In Megatron-LM, required implementation for manual registration is already provided.
             # So we enable the manual registration by default when nccl-ub and use_megatron_fsdp is set.
@@ -3564,11 +3580,41 @@ def _add_experimental_args(parser):
                         help="When using Megatron-FSDP double buffering, persist non-unit modules that "
                              "are not included in the symmetric buffer pool. May be necessary for NCCL "
                              "UBR or CUDA Graphs on hybrid architectures.")
-    group.add_argument(
+    fsdp3_gather_order = group.add_mutually_exclusive_group()
+    fsdp3_gather_order.add_argument(
         "--fsdp3-all-gather-after-previous-layer-gradient-accumulation",
         action="store_true",
         help="Wait for the previous gradient accumulation before Megatron-FSDP-3 backward "
         "parameter all-gather on a process group shared with reduce-scatter.",
+    )
+    fsdp3_gather_order.add_argument(
+        "--fsdp3-all-gather-before-previous-layer-gradient-accumulation",
+        action="store_true",
+        help="Wait for the next Megatron-FSDP-3 backward parameter all-gather before "
+        "accumulating the previous layer's reduced gradient shards.",
+    )
+    group.add_argument(
+        "--fsdp3-persistent-kernel-rs-ag",
+        action="store_true",
+        default=False,
+        help="Queue FSDP-3 reductions before gathers in a persistent multimem kernel. "
+        "Accumulate each gradient shard on a separate stream once its reduction completes.",
+    )
+    group.add_argument(
+        "--fsdp3-ag-rs-overlap",
+        action="store_true",
+        help="Run concurrent AG and RS on disjoint persistent CTA cohorts (implies persistent).",
+    )
+    group.add_argument(
+        "--fsdp3-enable-qos-tensor-parallel-awareness",
+        action="store_true",
+        help="Pause persistent AG and RS during TE Userbuffers communication (requires patched TE and NCCL).",
+    )
+    group.add_argument(
+        "--fsdp3-launch-comm-first",
+        action="store_true",
+        default=False,
+        help="Wait for FSDP-3 communication launch events before computing the layer.",
     )
     group.add_argument(
         "--fsdp-cpu-offload",

@@ -28,7 +28,7 @@ import warnings
 from collections import defaultdict, namedtuple
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, cast
 
 import torch
 from torch.distributed import _coalescing_manager
@@ -2199,6 +2199,9 @@ def _get_parameter_groups(
     return (bucket_groups, param_to_param_group, bucket_to_bucket_group)
 
 
+_PendingGradAccumulation = tuple[torch.cuda.Stream, Callable[[], None]]
+
+
 class ParamAndGradBuffer:
     """A class that manages parameter grouping, buffer allocation, and
     communication operations for data-parallel distributed training.
@@ -2269,6 +2272,8 @@ class ParamAndGradBuffer:
         self.ddp_config = ddp_config
         self.use_decoupled_grad = ddp_config.megatron_fsdp_use_decoupled_grad
         self.grad_accumulation_events: dict[torch.distributed.ProcessGroup, torch.cuda.Event] = {}
+        # Deferred FSDP-3 reductions, keyed by the first bucket in each coalesced group.
+        self.pending_grad_accumulations: dict[int, _PendingGradAccumulation] = {}
         self.module = module
         self.bucketing_policy = bucketing_policy
         self.param_to_name = {p: name for name, p in self.module.named_parameters()}
@@ -4418,6 +4423,21 @@ class BucketStatus(Enum):
     READY_TO_USE = 4
 
 
+class _GradCompletion(Protocol):
+    """A CUDA event or deferred persistent reduction consumed on the current stream."""
+
+    def wait(self) -> None: ...
+
+
+@dataclasses.dataclass(slots=True)
+class _GradReduceBucket:
+    """Keep the bucket in the reduction queue even while its add is deferred."""
+
+    bucket_id: int
+    event: _GradCompletion | None = None
+    release: Callable[[], None] | None = None
+
+
 class GradReducePipeline:
     """
     Pipeline for reducing gradients.
@@ -4431,7 +4451,7 @@ class GradReducePipeline:
     ) -> None:
         self.buffer = param_and_grad_buffer
         # Track the status of ongoing gradient reduce-scatter operations before optimizer step.
-        self.grad_reduce_queue = []
+        self.grad_reduce_queue: list[_GradReduceBucket] = []
         self.bucket_status = {
             # All buckets are initially deallocated / empty after initialization
             # of ParamAndGradBuffer.
@@ -4443,6 +4463,13 @@ class GradReducePipeline:
         self.bucket_grad_ready_params = [set() for _ in range(self.buffer.num_buckets)]
         self.rs_stream = rs_stream
         self.check_nans = check_nans
+        cfg = self.buffer.ddp_config
+        if getattr(cfg, "fsdp3_persistent_kernel_rs_ag", False) or getattr(
+            cfg, "fsdp3_launch_comm_first", False
+        ):
+            from .fsdp3_communication import FSDP3Communication
+
+            self.buffer.fsdp3_comm = FSDP3Communication(self.buffer)
         self._nvtx_collective = (
             "AR" if self.buffer.ddp_config.data_parallel_sharding_strategy == "no_shard" else "RS"
         )
@@ -4600,10 +4627,10 @@ class GradReducePipeline:
         # Release the grad buckets only after the (last) D2H copy completes.
         for bucket_id in bucket_group:
             self.grad_reduce_queue.append(
-                (
+                _GradReduceBucket(
+                    bucket_id,
                     offload_event,
                     self._get_free_up_grad_bucket_closure(bucket_id, offload_event),
-                    bucket_id,
                 )
             )
 
@@ -4635,6 +4662,18 @@ class GradReducePipeline:
             bucket.data.zero_()
         gbuf.slot_filled = True
 
+    def _retire_grad_bucket(self) -> int:
+        bucket = self.grad_reduce_queue.pop(0)
+        if bucket.event is None:
+            # No subsequent backward gather before buffer reuse or the end of
+            # backward. The first bucket submits the entire coalesced group.
+            _, finish = self.buffer.pending_grad_accumulations.pop(bucket.bucket_id)
+            finish()
+        assert bucket.event is not None and bucket.release is not None
+        bucket.event.wait()
+        bucket.release()
+        return bucket.bucket_id
+
     def wait_for_previous_grad_reduce(
         self, suggested_queue_size: int = 1, suggested_queue_capacity: Optional[int] = None
     ):
@@ -4648,24 +4687,18 @@ class GradReducePipeline:
         """
         if suggested_queue_capacity is not None:
             queue_space = sum(
-                [
-                    self.buffer.parameter_groups[bucket_id].main_grad_buffer.bucket_index.size
-                    for _, _, bucket_id in self.grad_reduce_queue
-                ]
+                self.buffer.parameter_groups[bucket.bucket_id].main_grad_buffer.bucket_index.size
+                for bucket in self.grad_reduce_queue
             )
             while queue_space > suggested_queue_capacity:
-                grad_reduce_event, free_up_grad_bucket, bucket_id = self.grad_reduce_queue.pop(0)
-                grad_reduce_event.wait()
-                free_up_grad_bucket()
+                bucket_id = self._retire_grad_bucket()
                 queue_space -= self.buffer.parameter_groups[
                     bucket_id
                 ].main_grad_buffer.bucket_index.size
         else:
             suggested_queue_size = max(0, min(suggested_queue_size, self.buffer.num_buckets - 1))
             while len(self.grad_reduce_queue) > suggested_queue_size:
-                grad_reduce_event, free_up_grad_bucket, _ = self.grad_reduce_queue.pop(0)
-                grad_reduce_event.wait()
-                free_up_grad_bucket()
+                self._retire_grad_bucket()
 
     def _enforce_double_buffer_limit(self, add_buckets):
         if self.buffer.main_grad_alloc is None:
@@ -4682,8 +4715,8 @@ class GradReducePipeline:
         ), f"Double buffer limit exceeded. Current double_buf_units: {double_buf_units}."
 
         keep_n = len(self.grad_reduce_queue)
-        for _, _, bucket_id in reversed(self.grad_reduce_queue):
-            fsdp_unit_id = param_groups[bucket_id].fsdp_unit_id
+        for bucket in reversed(self.grad_reduce_queue):
+            fsdp_unit_id = param_groups[bucket.bucket_id].fsdp_unit_id
             if fsdp_unit_id in pool_units:
                 double_buf_units.add(fsdp_unit_id)
             if len(double_buf_units) > 2:
@@ -4749,6 +4782,38 @@ class GradReducePipeline:
         mp_policy = self.buffer.mp_policy
         if ddp_config.fsdp_double_buffer:
             self._enforce_double_buffer_limit(bucket_group)
+
+        native = getattr(self.buffer, "fsdp3_comm", None)
+        if native is not None and native.active:
+            # Keep a real queue entry even while RS is waiting for the next prefetch.
+            # Its wait() submits an unpaired RS on eviction or at the backward tail.
+            native.stream.wait_stream(torch.cuda.current_stream())
+            for bucket_id in bucket_group:
+                gbuf = self.get_fsdp_buffer(bucket_id)
+                group = self.buffer.parameter_groups[bucket_id]
+                rs_group = self.buffer.dist_index.get_reduce_scatter_group(group.is_expert_param)
+                with torch.cuda.stream(native.stream):
+                    bucket = gbuf.fetch_bucket(dtype=mp_policy.grad_comm_dtype)
+                    op = gradient_reduce_preprocessing(
+                        bucket.data, gbuf.gradient_scaling_factor, ddp_config, allow_premul=False
+                    )
+                work = native.reduce(
+                    rs_group if rs_group is not None else gbuf.data_parallel_group,
+                    bucket.data,
+                    gbuf.get_shard_from_bucket(bucket),
+                    gbuf.get_shard_from_local_buffer(),
+                    op,
+                    self.grad_reduce_nvtx_label([bucket_id]),
+                    defer=async_op and native.can_fuse and group.fsdp_unit_id is not None,
+                )
+                self.bucket_status[bucket_id] = BucketStatus.COMMUNICATING
+                release = self._get_free_up_grad_bucket_closure(bucket_id)
+                if async_op:
+                    self.grad_reduce_queue.append(_GradReduceBucket(bucket_id, work, release))
+                else:
+                    work.wait()
+                    release()
+            return True
 
         current_stream = torch.cuda.current_stream()
         # CPU-offloaded gradient buffers. Sharded: the reduced gradient shard is
@@ -4871,6 +4936,54 @@ class GradReducePipeline:
                     # Mark bucket ID as CUDA work-in-progress.
                     self.bucket_status[bucket_id] = BucketStatus.COMMUNICATING
 
+        buckets = [_GradReduceBucket(bucket_id) for bucket_id in bucket_group]
+
+        def finish() -> None:
+            self._finish_gradient_reduce(
+                buckets,
+                reduce_scatter_stream,
+                comm_group=rs_group if rs_group is not None else dp_group,
+                grad_accum_closure=grad_accum_closure,
+                grad_offload_closure=grad_offload_closure,
+                offload_staging=offload_staging,
+                outer_fsdp_group_grad_reduce=outer_fsdp_group_grad_reduce,
+                async_op=async_op,
+            )
+
+        if (
+            async_op
+            and ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
+            and ddp_config.fsdp3_all_gather_before_previous_layer_gradient_accumulation
+            and (grad_accum_closure or offload_staging)
+        ):
+            # Keep the reduced shards alive, but don't enqueue their adds
+            # until the next backward AG has actually been issued.
+            self.buffer.pending_grad_accumulations[bucket_group[0]] = (
+                reduce_scatter_stream,
+                finish,
+            )
+        else:
+            finish()
+        if async_op:
+            self.grad_reduce_queue.extend(buckets)
+        return True
+
+    def _finish_gradient_reduce(
+        self,
+        buckets: list[_GradReduceBucket],
+        reduce_scatter_stream: torch.cuda.Stream,
+        *,
+        comm_group: torch.distributed.ProcessGroup,
+        grad_accum_closure: list[tuple[torch.Tensor, torch.Tensor]],
+        grad_offload_closure: list[tuple[DataParallelBuffer, torch.Tensor]],
+        offload_staging: dict[int, tuple[torch.Tensor, torch.cuda.Event | None]],
+        outer_fsdp_group_grad_reduce: bool,
+        async_op: bool,
+    ) -> None:
+        """Accumulate on the RS stream before offload, outer reduction and bucket release."""
+        ddp_config = self.buffer.ddp_config
+        mp_policy = self.buffer.mp_policy
+        with torch.cuda.stream(reduce_scatter_stream):
             for local_grad, reduced_grad in grad_accum_closure:
                 if ddp_config.data_parallel_sharding_strategy in ["no_shard", "optim"]:
                     # Copy the reduced gradient into the main gradient buffer.
@@ -4909,7 +5022,6 @@ class GradReducePipeline:
                 ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
                 and ddp_config.fsdp3_all_gather_after_previous_layer_gradient_accumulation
             ):
-                comm_group = rs_group if rs_group is not None else dp_group
                 self.buffer.grad_accumulation_events[comm_group] = reduce_scatter_view_out_event
 
         # Offload the accumulated / reduced gradients to CPU after the reduction.
@@ -4939,7 +5051,8 @@ class GradReducePipeline:
                     # List of gradient accumulation closure tasks.
                     # (grad_buffer, reduced_grad)
                     grad_accum_closure = []
-                    for bucket_id in bucket_group:
+                    for bucket in buckets:
+                        bucket_id = bucket.bucket_id
                         # Skip gradient scaling for DP-Outer, because the
                         # (DP-Shard, DP-Outer) scaling is already applied.
                         if ddp_config.average_in_collective:
@@ -5022,23 +5135,15 @@ class GradReducePipeline:
 
             reduce_scatter_view_out_event = self.outer_fsdp_group_grad_reduce_stream.record_event()
 
-        free_up_grad_bucket_func = {}
-        for bucket_id in bucket_group:
-            free_up_grad_bucket_func[bucket_id] = self._get_free_up_grad_bucket_closure(
-                bucket_id, unsharded_offload_event
+        if not async_op:
+            reduce_scatter_view_out_event.wait()
+        for bucket in buckets:
+            bucket.event = reduce_scatter_view_out_event
+            bucket.release = self._get_free_up_grad_bucket_closure(
+                bucket.bucket_id, unsharded_offload_event
             )
-
-        if async_op:
-            for bucket_id, free_up_grad_bucket in free_up_grad_bucket_func.items():
-                self.grad_reduce_queue.append(
-                    (reduce_scatter_view_out_event, free_up_grad_bucket, bucket_id)
-                )
-            return True
-
-        reduce_scatter_view_out_event.wait()
-        for free_up_grad_bucket in free_up_grad_bucket_func.values():
-            free_up_grad_bucket()
-        return True
+            if not async_op:
+                bucket.release()
 
     def _get_free_up_grad_bucket_closure(
         self, bucket_id: int, offload_event: Optional[torch.cuda.Event] = None
@@ -5321,6 +5426,40 @@ class AllGatherPipeline:
             if event is not None:
                 stream.wait_event(event)
 
+    def _accumulate_after_gather(
+        self, buckets: list[int], *, bwd: bool, async_param_gather: bool = True
+    ) -> None:
+        """Order pending shard adds after the entire backward gather, including prefetch."""
+        pending = getattr(self.buffer, "pending_grad_accumulations", None)
+        if not bwd or not pending:
+            return
+        # Use the actual completions installed after coalescing or graph replay.
+        # Several buckets can share a single NCCL work handle.
+        work = {}
+        for bucket_id in buckets:
+            wbuf = self.get_fsdp_buffer(bucket_id, bwd)
+            if wbuf.cpu_offload and not wbuf.is_data_distributed:
+                continue
+            completion, _ = self.param_gather_event_map[self.get_bucket_key(bucket_id, bwd)]
+            work[id(completion)] = completion
+        if not work:
+            return
+        if async_param_gather:
+            gather_work = tuple(work.values())
+        else:
+            # Synchronous coalescing already waited on the launch stream.
+            stream = self.ag_stream if self.ag_stream is not None else torch.cuda.current_stream()
+            gather_work = (stream.record_event(),)
+        # NCCL Work.wait() orders the current stream after the collective.
+        # Waiting on the AG launch stream alone would miss asynchronous NCCL work.
+        for rs_stream in dict.fromkeys(stream for stream, _ in pending.values()):
+            with torch.cuda.stream(rs_stream):
+                for completion in gather_work:
+                    completion.wait()
+        for _, finish in pending.values():
+            finish()
+        pending.clear()
+
     def all_gather_params(
         self,
         params: List[torch.Tensor],
@@ -5471,6 +5610,15 @@ class AllGatherPipeline:
             if self.bucket_status[self.get_bucket_key(bucket_id, bwd)]
             in (BucketStatus.EMPTY, BucketStatus.PRESERVED)
         ]
+        native = getattr(self.buffer, "fsdp3_comm", None)
+        if native is not None and native.active:
+            # Only speculative backward gathers may consume a deferred gradient.
+            # A demand gather still has its own completion wait in wait_bucket_ready().
+            native.gather(self, ag_buckets, requested_buckets, bwd=bwd)
+            if not async_param_gather:
+                for bucket_id in ag_buckets:
+                    self.wait_bucket_ready(bucket_id, bwd)
+            return
         if len(ag_buckets) == 0:
             return
 
@@ -5576,9 +5724,11 @@ class AllGatherPipeline:
                     mark_bucket_ready_to_use,
                 )
 
+        self._accumulate_after_gather(ag_buckets, bwd=bwd, async_param_gather=async_param_gather)
+
         # Wait for all-gather to finish
         if not async_param_gather:
-            for bucket_id in buckets:
+            for bucket_id in ag_buckets:
                 self.wait_bucket_ready(bucket_id, bwd)
 
     def wait_bucket_ready(self, bucket_id, bwd, empty_ok=False):
@@ -5766,7 +5916,7 @@ class AllGatherPipeline:
 
 
 @torch.no_grad()
-def gradient_reduce_preprocessing(grad_data, scaling_factor, ddp_config):
+def gradient_reduce_preprocessing(grad_data, scaling_factor, ddp_config, *, allow_premul=True):
     """
     Gradient reduce preprocessing for gradient averaging and gradient scaling.
     """
@@ -5780,7 +5930,7 @@ def gradient_reduce_preprocessing(grad_data, scaling_factor, ddp_config):
     elif ddp_config.average_in_collective:
         # Scaling overridden by AVG reduction.
         reduce_op = torch.distributed.ReduceOp.AVG
-    elif ddp_config.gradient_reduce_div_fusion and grad_data.dtype != torch.bfloat16:
+    elif allow_premul and ddp_config.gradient_reduce_div_fusion and grad_data.dtype != torch.bfloat16:
         # Fused SUM reduction.
         reduce_op = torch.distributed._make_nccl_premul_sum(scaling_factor)
     else:
