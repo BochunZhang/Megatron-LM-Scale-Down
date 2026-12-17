@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Stream-ordered FSDP-3 communication for GPU-resident, eager training."""
+"""Stream-ordered FSDP-3 communication for GPU-resident training."""
 
 from __future__ import annotations
 
@@ -13,7 +13,15 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from .multimem import MultimemOptions, MultimemQueue, MultimemTask, bind_multimem, enable_tp_qos
+from .multimem import (
+    MultimemGraphBatch,
+    MultimemOptions,
+    MultimemQueue,
+    MultimemTask,
+    bind_multimem,
+    bind_multimem_plan,
+    enable_tp_qos,
+)
 
 
 class _CollConfig(ct.Structure):
@@ -67,6 +75,7 @@ class _NativeCollectives:
     """Borrow PyTorch communicators and their existing symmetric memory registrations."""
 
     options = MultimemOptions()
+    plan_entry_size = 0
 
     def __init__(
         self, *, persistent: bool, launch_first: bool, overlap: bool = False, qos: bool = False
@@ -118,7 +127,7 @@ class _NativeCollectives:
         return self._comms[key]
 
     def enqueue(self, group, stream, event, tasks: list[MultimemTask]) -> MultimemQueue:
-        """Start a dynamic queue for one ordered run of this communicator."""
+        """Use an HBM plan during full capture and a dynamic queue for eager calls."""
         # Size the grid for this communicator. Eight GPUs with TP=2 have two
         # independent four-rank FSDP groups. Preserve explicit tuning overrides.
         ctas = self.ctas
@@ -128,6 +137,21 @@ class _NativeCollectives:
                 0,
             )
             ctas = 4 if hopper_dp4 else 2
+        if self.plan_entry_size:
+            from megatron.core.full_cuda_graph import FullCudaGraphWrapper
+
+            storage = FullCudaGraphWrapper.active_plan_storage
+            if storage is not None:
+                size = self.plan_entry_size * len(tasks)
+                addresses = storage.reserve(size, stream)
+                if addresses is not None:
+                    return MultimemGraphBatch(
+                        self.lib, ctas, self.options, storage.streams, (*addresses, size),
+                        stream, tasks, group,
+                        self._comm(group, stream.device),
+                    )
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("FSDP3 Plan capture requires FullCudaGraphWrapper")
         queue = MultimemQueue(self.lib, ctas, len(tasks), stream.device, options=self.options)
         queue.launch(self._comm(group, stream.device), group, stream, event, tasks)
         return queue
@@ -198,11 +222,10 @@ class FSDP3Communication:
         if (
             cfg.data_parallel_sharding_strategy != "optim_grads_params"
             or cfg.fsdp_cpu_offload
-            or cfg.megatron_fsdp_cuda_graph_mode
             or buffer.dist_index.use_hybrid_fsdp
         ):
             raise ValueError(
-                "Native FSDP3 communication requires eager, GPU-resident, non-hybrid FSDP3"
+                "Native FSDP3 communication requires GPU-resident, non-hybrid FSDP3"
             )
         if self.persistent and (not cfg.nccl_ub or cfg.disable_symmetric_registration):
             raise ValueError("Persistent FSDP3 requires symmetric NCCL user buffers")
@@ -213,12 +236,16 @@ class FSDP3Communication:
             raise ValueError(
                 "Persistent RS/AG owns gradient accumulation order. Disable separate gather ordering."
             )
+        if cfg.megatron_fsdp_cuda_graph_mode and (not self.persistent or self.launch_first):
+            raise ValueError("Full iteration FSDP3 requires persistent mode without launch events")
         self.native = _NativeCollectives(
             persistent=self.persistent,
             launch_first=self.launch_first,
             overlap=cfg.fsdp3_ag_rs_overlap,
             qos=cfg.fsdp3_enable_qos_tensor_parallel_awareness,
         )
+        if cfg.megatron_fsdp_cuda_graph_mode:
+            self.native.plan_entry_size = bind_multimem_plan(self.native.lib)
         self.stream = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
         self.accumulation_stream = torch.cuda.Stream() if self.persistent else None
         self.started = None

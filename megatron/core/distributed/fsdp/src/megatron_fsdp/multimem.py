@@ -26,6 +26,10 @@ class _Descriptor(ct.Structure):
     ]
 
 
+class _PlanTask(ct.Structure):
+    _fields_ = [("task", _Descriptor), ("pause_cycles", ct.c_uint32), ("qos", ct.c_uint32)]
+
+
 class _Row(ct.Structure):
     _fields_ = [
         ("start", ct.c_uint64),
@@ -263,21 +267,8 @@ class MultimemQueue:
                 f"NCCL multimem failure ({result}): {self.lib.ncclGetErrorString(result)!r}"
             )
 
-    def launch(self, comm: int, group, stream, started, tasks: list[MultimemTask]) -> None:
-        """Publish RS and AG requests after launch, then close without waiting for drain."""
-        if len(tasks) != self.capacity:
-            raise ValueError("Queue storage must cover the whole hook without slot reuse")
-        descs = [task.descriptor(group, stream) for task in tasks]
-        for task, desc in zip(tasks, descs):
-            self.check(self.lib.ncclMultimemCheck(comm, ct.byref(desc)))
-            if _capture is not None:
-                name = (
-                    "ncclSymkRun_ReduceScatter_LDMC" if desc.kind else "ncclSymkRun_AllGather_STMC"
-                )
-                self.labels.append((name, desc.dtype, desc.op, task.label))
-        ticket = ct.c_uint32()
-        options = self.options
-        if options.overlap:
+    def _split(self, tasks, descs):
+        if self.options.overlap:
             nr = sum(desc.kind for desc in descs)
             if 0 < nr < len(descs):
                 if self.ctas > 4:
@@ -295,7 +286,24 @@ class MultimemQueue:
                 rs, ag = list(spans(tasks[:nr])), list(spans(tasks[nr:]))
                 if any(a < d and c < b for a, b in rs for c, d in ag):
                     raise ValueError("Overlapping FSDP3 RS and AG buffers cannot run concurrently")
-                self.rs_prefix = nr
+                return nr
+        return 0
+
+    def launch(self, comm: int, group, stream, started, tasks: list[MultimemTask]) -> None:
+        """Publish RS and AG requests after launch, then close without waiting for drain."""
+        if len(tasks) != self.capacity:
+            raise ValueError("Queue storage must cover the whole hook without slot reuse")
+        descs = [task.descriptor(group, stream) for task in tasks]
+        for task, desc in zip(tasks, descs):
+            self.check(self.lib.ncclMultimemCheck(comm, ct.byref(desc)))
+            if _capture is not None:
+                name = (
+                    "ncclSymkRun_ReduceScatter_LDMC" if desc.kind else "ncclSymkRun_AllGather_STMC"
+                )
+                self.labels.append((name, desc.dtype, desc.op, task.label))
+        ticket = ct.c_uint32()
+        options = self.options
+        self.rs_prefix = self._split(tasks, descs)
         args = (
             self.ptr,
             self.capacity,
@@ -339,3 +347,53 @@ class MultimemQueue:
     def retain_until(self, event: torch.cuda.Event) -> None:
         """Keep the mapped ticket alive through a second stream's last read."""
         self._consumers.append(event)
+
+
+class MultimemGraphBatch(MultimemQueue):
+    """A single immutable HBM slice. All its tickets retire at the kernel boundary."""
+
+    def __init__(self, lib, ctas, options, streams, storage, stream, tasks, group, comm):
+        self.streams = streams
+        self.lib = lib
+        self.ctas = ctas
+        self.options = options
+        descriptors = [task.descriptor(group, stream) for task in tasks]
+        prefix = self._split(tasks, descriptors)
+        batch = (_PlanTask * len(tasks))(
+            *(
+                _PlanTask(d, options.rs_cycles if d.kind else options.ag_cycles, int(options.qos))
+                for d in descriptors
+            )
+        )
+        host, device, size = storage
+        self.check(
+            lib.ncclMultimemPlanRecord(
+                comm, None, ctas, prefix, batch, len(tasks), host, device, size, stream.cuda_stream
+            )
+        )
+        self.finished = stream.record_event()
+
+    def wait(self, ticket: int, stream: torch.cuda.Stream) -> None:
+        """Use a graph edge instead of polling a CPU ticket from a previous replay."""
+        self.streams.add(stream)
+        stream.wait_event(self.finished)
+
+    def retain_until(self, event: torch.cuda.Event) -> None:
+        """Graph storage is retained by the graph itself."""
+
+
+def bind_multimem_plan(lib: ct.CDLL) -> int:
+    """Validate the capture ABI before starting training and return the HBM entry size."""
+    ptr, u32 = ct.c_void_p, ct.c_uint32
+    if not hasattr(lib, "ncclMultimemPlanRecord") or not hasattr(lib, "ncclMultimemPlanEntrySize"):
+        raise RuntimeError("Full iteration FSDP3 needs the current persistent NCCL Plan library")
+    lib.ncclMultimemPlanRecord.argtypes = [
+        ptr, ptr, ct.c_int, u32, ct.POINTER(_PlanTask), u32, ptr, ptr, ct.c_size_t, ptr
+    ]
+    lib.ncclMultimemPlanRecord.restype = ct.c_int
+    lib.ncclMultimemPlanEntrySize.argtypes = []
+    lib.ncclMultimemPlanEntrySize.restype = ct.c_size_t
+    size = lib.ncclMultimemPlanEntrySize()
+    if not size:
+        raise RuntimeError("Invalid NCCL Plan entry size")
+    return size

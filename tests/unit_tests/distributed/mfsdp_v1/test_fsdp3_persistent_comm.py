@@ -559,3 +559,105 @@ def test_qos_requires_supported_nccl_and_balanced_references(monkeypatch):
     monkeypatch.setattr(multimem.ct, "CDLL", lambda _: driver)
     with pytest.raises(RuntimeError, match="Unbalanced"):
         multimem._read_qos()
+
+
+def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch):
+    from megatron.core.full_cuda_graph import FullCudaGraphWrapper, _GraphPlanStorage
+
+    lib = Mock()
+    lib.ncclMultimemPlanEntrySize.return_value = 128
+    lib.ncclMultimemPlanRecord.return_value = 0
+    native = comm._NativeCollectives.__new__(comm._NativeCollectives)
+    native.lib = lib
+    native.ctas = 2
+    native.options = multimem.MultimemOptions(overlap=True, qos=True, ag_cycles=16, rs_cycles=32)
+    native.plan_entry_size = multimem.bind_multimem_plan(lib)
+    native._comm = Mock(return_value=123)
+    stream, accumulation, root = Mock(), Mock(), Mock()
+    stream.cuda_stream = 77
+    warmup = _GraphPlanStorage()
+    assert warmup.reserve(256, stream) is None
+    graph = SimpleNamespace()
+    host, device = torch.zeros(256, dtype=torch.uint8), torch.zeros(256, dtype=torch.uint8)
+    monkeypatch.setattr(torch, "empty", Mock(side_effect=[host, device]))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: root)
+    storage = _GraphPlanStorage(graph, warmup.used)
+    monkeypatch.setattr(FullCudaGraphWrapper, "active_plan_storage", storage)
+    tasks = []
+    for i, kind in enumerate((1, 0)):
+        task = Mock()
+        for j, tensor in enumerate((task.send, task.recv)):
+            tensor.data_ptr.return_value = 4096 * (2 * i + j + 1)
+            tensor.numel.return_value = 64
+            tensor.element_size.return_value = 2
+        task.descriptor.return_value = multimem._Descriptor(
+            task.send.data_ptr(), task.recv.data_ptr(), 64, 9, 0, kind
+        )
+        tasks.append(task)
+    batch = native.enqueue(object(), stream, None, tasks)
+    args = lib.ncclMultimemPlanRecord.call_args.args
+    assert args[:4] == (123, None, 2, 1)
+    assert args[5:] == (2, host.data_ptr(), device.data_ptr(), 256, 77)
+    assert [(t.task.recv, t.pause_cycles, t.qos) for t in args[4]] == [
+        (8192, 32, 1),
+        (16384, 16, 1),
+    ]
+    lib.ncclMultimemStartEx.assert_not_called()
+    batch.wait(1, accumulation)
+    accumulation.wait_event.assert_called_once_with(batch.finished)
+    storage.join()
+    assert {call.args[0] for call in root.wait_stream.call_args_list} == {stream, accumulation}
+    host.fill_(42)
+    storage.upload()
+    assert graph._fsdp_plan_storage is device
+    assert torch.equal(device, host)
+    with pytest.raises(RuntimeError, match="exceeds warmup"):
+        storage.reserve(1, stream)
+
+
+def test_graph_plan_requires_new_abi():
+    with pytest.raises(RuntimeError, match="Plan library"):
+        multimem.bind_multimem_plan(Mock(spec=["ncclMultimemStart"]))
+
+
+def test_full_iteration_uploads_once_before_first_replay(monkeypatch):
+    from megatron.core import full_cuda_graph as cg
+
+    wrapper = cg.FullCudaGraphWrapper
+    monkeypatch.setattr(wrapper, "cuda_graph", {"training": None})
+    monkeypatch.setattr(wrapper, "curr_iteration", {"training": 0})
+    monkeypatch.setattr(wrapper, "result", {"training": None})
+    monkeypatch.setattr(cg, "StaticBufferLoader", Mock())
+    monkeypatch.setattr(cg, "get_all_rng_states", lambda: {})
+    monkeypatch.setattr(cg, "get_shared_capture_stream", Mock())
+    monkeypatch.setattr(cg, "get_graph_pool", Mock())
+    monkeypatch.setattr(torch.distributed, "barrier", Mock())
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: nullcontext())
+    graph = Mock()
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
+    host, device = torch.zeros(128, dtype=torch.uint8), torch.zeros(128, dtype=torch.uint8)
+    monkeypatch.setattr(torch, "empty", Mock(side_effect=[host, device]))
+    calls = []
+
+    def step(**kwargs):
+        storage = wrapper.active_plan_storage
+        addresses = storage.reserve(128, 1)
+        if addresses is None:
+            calls.append("warmup")
+        else:
+            calls.append("capture")
+            host.fill_(17)
+
+    def replay():
+        assert device[0].item() == 17
+        host.zero_()
+        calls.append("replay")
+
+    graph.replay.side_effect = replay
+    run = wrapper(step, cuda_graph_warmup_steps=1)
+    for _ in range(3):
+        run(model=object(), data_iterator=None, num_microbatches=1, seq_length=32, forward_only=False)
+    assert calls == ["warmup", "capture", "replay", "replay"]
+    assert wrapper.active_plan_storage is None
