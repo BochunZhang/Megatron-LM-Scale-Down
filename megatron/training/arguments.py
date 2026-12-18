@@ -1105,6 +1105,10 @@ def validate_args(args, defaults={}):
         if "optimizer" in args.fsdp_cpu_offload and args.use_precision_aware_optimizer:
             raise ValueError("Megatron-FSDP optimizer offload requires MCore-owned main weights.")
 
+    if args.fsdp3_ag_warps or args.fsdp3_rs_warps:
+        if min(args.fsdp3_ag_warps, args.fsdp3_rs_warps) <= 0 or args.fsdp3_ag_warps + args.fsdp3_rs_warps != 16:
+            raise ValueError("FSDP3 AG and RS warps must be positive and sum to 16")
+        args.fsdp3_ag_rs_overlap = True
     if args.fsdp3_ag_rs_overlap or args.fsdp3_enable_qos_tensor_parallel_awareness:
         args.fsdp3_persistent_kernel_rs_ag = True
     if args.fsdp3_enable_qos_tensor_parallel_awareness and (
@@ -3600,6 +3604,8 @@ def _add_experimental_args(parser):
         help="Queue FSDP-3 reductions before gathers in a persistent multimem kernel. "
         "Accumulate each gradient shard on a separate stream once its reduction completes.",
     )
+    group.add_argument("--fsdp3-ag-warps", type=int, default=0, help="AG warps per mixed FSDP3 CTA")
+    group.add_argument("--fsdp3-rs-warps", type=int, default=0, help="RS warps per mixed FSDP3 CTA")
     group.add_argument(
         "--fsdp3-ag-rs-overlap",
         action="store_true",

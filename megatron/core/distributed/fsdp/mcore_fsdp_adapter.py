@@ -127,6 +127,8 @@ class FullyShardedDataParallel(_BaseDataParallel):
         self.num_moe_experts = getattr(config, "num_moe_experts", None)
 
         self.ddp_config = ddp_config
+        if ddp_config.fsdp3_ag_warps or ddp_config.fsdp3_rs_warps:
+            ddp_config.fsdp3_ag_rs_overlap = True
         if ddp_config.fsdp3_ag_rs_overlap or ddp_config.fsdp3_enable_qos_tensor_parallel_awareness:
             if not ddp_config.fsdp3_persistent_kernel_rs_ag:
                 raise ValueError("FSDP3 AG/RS overlap and TP QoS require persistent multimem.")

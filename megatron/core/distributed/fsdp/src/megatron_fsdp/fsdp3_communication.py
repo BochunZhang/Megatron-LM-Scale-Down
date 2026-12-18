@@ -78,7 +78,8 @@ class _NativeCollectives:
     plan_entry_size = 0
 
     def __init__(
-        self, *, persistent: bool, launch_first: bool, overlap: bool = False, qos: bool = False
+        self, *, persistent: bool, launch_first: bool, overlap: bool = False, qos: bool = False,
+        ag_warps: int = 0, rs_warps: int = 0,
     ) -> None:
         lib = self.lib = _loaded_nccl()
         override = os.environ.get("NCCL_SYM_CTAS") if persistent else None
@@ -102,6 +103,8 @@ class _NativeCollectives:
         if persistent:
             self.options = MultimemOptions(
                 overlap=overlap,
+                ag_warps=ag_warps,
+                rs_warps=rs_warps,
                 qos=qos,
                 ag_cycles=int(os.environ.get("NCCL_SYM_AG_STMC_PAUSE_CYCLES", "0")),
                 rs_cycles=int(os.environ.get("NCCL_SYM_RS_LDMC_PAUSE_CYCLES", "0")),
@@ -244,7 +247,9 @@ class FSDP3Communication:
         self.native = _NativeCollectives(
             persistent=self.persistent,
             launch_first=self.launch_first,
-            overlap=cfg.fsdp3_ag_rs_overlap,
+            overlap=bool(cfg.fsdp3_ag_rs_overlap or cfg.fsdp3_ag_warps or cfg.fsdp3_rs_warps),
+            ag_warps=cfg.fsdp3_ag_warps,
+            rs_warps=cfg.fsdp3_rs_warps,
             qos=cfg.fsdp3_enable_qos_tensor_parallel_awareness,
         )
         if cfg.megatron_fsdp_cuda_graph_mode:

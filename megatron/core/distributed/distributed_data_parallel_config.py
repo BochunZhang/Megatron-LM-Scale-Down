@@ -162,6 +162,12 @@ class DistributedDataParallelConfig:
     fsdp3_persistent_kernel_rs_ag: bool = False
     """Queue FSDP-3 multimem tasks, issuing reductions before gathers and accumulating on RS completion."""
 
+    fsdp3_ag_warps: int = 0
+    """AG warps per CTA in mixed batches. Set both counts to zero for legacy scheduling."""
+
+    fsdp3_rs_warps: int = 0
+    """RS warps per CTA. Positive AG and RS counts must sum to 16."""
+
     fsdp3_ag_rs_overlap: bool = False
     """Give independent RS and AG tasks separate CTA cohorts in a persistent grid."""
 

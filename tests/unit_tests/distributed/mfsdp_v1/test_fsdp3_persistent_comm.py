@@ -510,7 +510,9 @@ def test_trace_retains_storage_and_records_device_function_names(monkeypatch, tm
 @pytest.mark.parametrize(
     "ag_pause,rs_pause,qos", [(0, 0, False), (32, 64, False), (0, 0, True), (128, 0, True)]
 )
-def test_dual_grid_submission(monkeypatch, ag_pause, rs_pause, qos):
+@pytest.mark.parametrize("layout", [(), (6, 10)])
+def test_dual_grid_submission(monkeypatch, ag_pause, rs_pause, qos, layout):
+
     lib, stream, event = Mock(), Mock(), Mock()
     lib.ncclMultimemQueueSize.return_value = 2048
     lib.ncclMultimemCheck.return_value = lib.ncclMultimemStartEx.return_value = 0
@@ -518,7 +520,7 @@ def test_dual_grid_submission(monkeypatch, ag_pause, rs_pause, qos):
     monkeypatch.setattr(multimem, "_inflight", multimem.deque())
     monkeypatch.setattr(torch, "empty", Mock(return_value=Mock(data_ptr=lambda: 4096)))
     options = multimem.MultimemOptions(
-        overlap=True, qos=qos, ag_cycles=ag_pause, rs_cycles=rs_pause
+        True, qos, ag_pause, rs_pause, *layout
     )
     queue = multimem.MultimemQueue(lib, 4, 3, stream.device, options=options)
     tasks = []
@@ -536,8 +538,10 @@ def test_dual_grid_submission(monkeypatch, ag_pause, rs_pause, qos):
         return 0
 
     lib.ncclMultimemSubmit.side_effect = publish
+    start = lib.ncclMultimemStartWarp if layout else lib.ncclMultimemStartEx
+    start.return_value = 0
     queue.launch(1, object(), stream, event, tasks)
-    assert lib.ncclMultimemStartEx.call_args.args[-4:] == (2, ag_pause, rs_pause, 3 if qos else 0)
+    assert start.call_args.args[7:] == (2, ag_pause, rs_pause, 3 if qos else 0, *layout)
     lib.ncclMultimemStart.assert_not_called()
     assert queue.rs_prefix == 2
     tasks[2].recv = tasks[0].send
@@ -545,7 +549,7 @@ def test_dual_grid_submission(monkeypatch, ag_pause, rs_pause, qos):
         multimem.MultimemQueue(lib, 4, 3, stream.device, options=options).launch(
             1, object(), stream, event, tasks
         )
-    assert lib.ncclMultimemStartEx.call_count == 1
+    assert start.call_count == 1
 
 
 @pytest.mark.parametrize("overlap,expected", [(True, 0), (False, 16384)])
@@ -590,7 +594,14 @@ def test_qos_requires_supported_nccl_and_balanced_references(monkeypatch):
         multimem._read_qos()
 
 
-def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch):
+@pytest.mark.parametrize("ag,rs", [(0, 16), (8, 7), (-1, 17), (16, 0)])
+def test_invalid_warp_layout(ag, rs):
+    with pytest.raises(ValueError, match="warps"):
+        multimem.MultimemOptions(overlap=True, ag_warps=ag, rs_warps=rs)
+
+
+@pytest.mark.parametrize("layout", [(), (8, 8)])
+def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch, layout):
     from megatron.core.full_cuda_graph import FullCudaGraphWrapper, _GraphPlanStorage
 
     lib = Mock()
@@ -599,7 +610,10 @@ def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch):
     native = comm._NativeCollectives.__new__(comm._NativeCollectives)
     native.lib = lib
     native.ctas = 2
-    native.options = multimem.MultimemOptions(overlap=True, qos=True, ag_cycles=16, rs_cycles=32)
+    native.options = multimem.MultimemOptions(True, True, 16, 32, *layout)
+    record = lib.ncclMultimemPlanRecordWarp if layout else lib.ncclMultimemPlanRecord
+    record.return_value = 0
+    assert native.options.warp_layout(0) == ()
     native.plan_entry_size = multimem.bind_multimem_plan(lib)
     native._comm = Mock(return_value=123)
     stream, accumulation, root = Mock(), Mock(), Mock()
@@ -624,9 +638,9 @@ def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch):
         )
         tasks.append(task)
     batch = native.enqueue(object(), stream, None, tasks)
-    args = lib.ncclMultimemPlanRecord.call_args.args
+    args = record.call_args.args
     assert args[:4] == (123, None, 2, 1)
-    assert args[5:] == (2, host.data_ptr(), device.data_ptr(), 256, 77)
+    assert args[5:] == (2, host.data_ptr(), device.data_ptr(), 256, 77, *layout)
     assert [(t.task.recv, t.pause_cycles, t.qos) for t in args[4]] == [
         (8192, 32, 1),
         (16384, 16, 1),

@@ -89,8 +89,17 @@ class MultimemOptions:
     qos: bool = False
     ag_cycles: int = 0
     rs_cycles: int = 0
+    ag_warps: int = 0
+    rs_warps: int = 0
+
+    def warp_layout(self, prefix: int) -> tuple[int, ...]:
+        """Single-direction batches keep all 16 warps on the existing kernel."""
+        return (self.ag_warps, self.rs_warps) if prefix and self.ag_warps else ()
 
     def __post_init__(self) -> None:
+        if self.ag_warps or self.rs_warps:
+            if not self.overlap or min(self.ag_warps, self.rs_warps) <= 0 or self.ag_warps + self.rs_warps != 16:
+                raise ValueError("AG and RS warps require overlap and positive counts summing to 16")
         if not all(0 <= n <= 0xFFFFFFFF for n in (self.ag_cycles, self.rs_cycles)):
             raise ValueError("Multimem pauses must fit unsigned 32-bit SM cycles")
 
@@ -154,6 +163,11 @@ def bind_multimem(lib: ct.CDLL, options: MultimemOptions = MultimemOptions()) ->
     }
     if options.extended:
         specs["StartEx"] = [*specs["Start"], u32, u32, u32, u32]
+    if options.ag_warps:
+        specs["StartWarp"] = [*specs["StartEx"], u32, u32]
+        specs["PlanRecordWarp"] = [
+            ptr, ptr, ct.c_int, u32, ct.POINTER(_PlanTask), u32, ptr, ptr, ct.c_size_t, ptr, u32, u32
+        ]
     for name, args in specs.items():
         fn = getattr(lib, "ncclMultimem" + name, None)
         if fn is None:
@@ -224,7 +238,8 @@ def stop_multimem_trace(directory: str) -> None:
                             launch,
                             rank,
                             cta
-                            + (batch.ctas if batch.rs_prefix and ticket > batch.rs_prefix else 0),
+                            + (batch.ctas if batch.rs_prefix and not batch.options.ag_warps
+                               and ticket > batch.rs_prefix else 0),
                             ticket,
                             row.sm,
                             name,
@@ -318,13 +333,16 @@ class MultimemQueue:
             started.cuda_event,
         )
         if options.extended:
+            layout = options.warp_layout(self.rs_prefix)
+            start = self.lib.ncclMultimemStartWarp if layout else self.lib.ncclMultimemStartEx
             self.check(
-                self.lib.ncclMultimemStartEx(
+                start(
                     *args,
                     self.rs_prefix,
                     options.ag_cycles_for_batch(self.rs_prefix),
                     options.rs_cycles,
                     3 if options.qos else 0,
+                    *layout,
                 )
             )
         else:
@@ -371,9 +389,11 @@ class MultimemGraphBatch(MultimemQueue):
             )
         )
         host, device, size = storage
+        layout = options.warp_layout(prefix)
+        record = lib.ncclMultimemPlanRecordWarp if layout else lib.ncclMultimemPlanRecord
         self.check(
-            lib.ncclMultimemPlanRecord(
-                comm, None, ctas, prefix, batch, len(tasks), host, device, size, stream.cuda_stream
+            record(
+                comm, None, ctas, prefix, batch, len(tasks), host, device, size, stream.cuda_stream, *layout
             )
         )
         self.finished = stream.record_event()
