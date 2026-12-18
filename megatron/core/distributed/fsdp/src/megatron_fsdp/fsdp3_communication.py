@@ -100,6 +100,9 @@ class _NativeCollectives:
         lib.ncclGetErrorString.restype = ct.c_char_p
         lib.ncclAllGatherConfig.argtypes = [*ag, ptr, ptr, ct.POINTER(_CollConfig)]
         lib.ncclReduceScatterConfig.argtypes = [*rs, ptr, ptr, ct.POINTER(_CollConfig)]
+        self.ce_ag = os.environ.get("FSDP3_CE_AG") == "1"
+        if self.ce_ag and (not persistent or launch_first or overlap or qos):
+            raise ValueError("CE AG requires serial persistent RS without launch events or QoS")
         if persistent:
             self.options = MultimemOptions(
                 overlap=overlap,
@@ -189,7 +192,10 @@ class _NativeCollectives:
         comm = self._comm(group, stream.device)
         handle = event.cuda_event if event is not None else None
         fn = lib.ncclAllGatherConfig if ag_args else lib.ncclReduceScatterConfig
-        result = fn(*(ag_args or rs_args), comm, stream.cuda_stream, ct.byref(_CollConfig(handle)))
+        config = _CollConfig(handle)
+        if ag_args and self.ce_ag:
+            config.CTAPolicy = 0x02  # NCCL_CTA_POLICY_ZERO, verify CE eligibility in the trace.
+        result = fn(*(ag_args or rs_args), comm, stream.cuda_stream, ct.byref(config))
         if result:
             raise RuntimeError(
                 f"FSDP3 NCCL submission failed ({result}): {lib.ncclGetErrorString(result)!r}"
@@ -321,7 +327,8 @@ class FSDP3Communication:
         for work in pending:
             task = MultimemTask(work.source, torch.empty_like(work.shard), work.op, work.label)
             requests.append((work.group, task, work, None))
-        for group, key, ag, label in gathers:
+        ce_gathers = gathers if self.native.ce_ag else ()
+        for group, key, ag, label in (() if self.native.ce_ag else gathers):
             requests.append((group, MultimemTask(*ag, None, label), None, key))
 
         # A FIFO borrows one communicator's windows and barrier slots. Never
@@ -345,6 +352,13 @@ class FSDP3Communication:
                     # Consumers retain their per-bucket wait. The event follows
                     # the grid on the communication stream, independent of add_.
                     pipeline._track_bucket_gather(key, queue.finished)
+
+        # The communication stream orders every RS grid before the CE copies.
+        # Keep per-bucket readiness after AG, independent of gradient accumulation.
+        for group, key, ag, label in ce_gathers:
+            with torch.cuda.nvtx.range(label):
+                self._submit(group, compute, ag=ag)
+            pipeline._track_bucket_gather(key, self.stream.record_event())
 
     def flush(self) -> None:
         """Submit RS-only work at the backward tail or before buffer reuse."""
