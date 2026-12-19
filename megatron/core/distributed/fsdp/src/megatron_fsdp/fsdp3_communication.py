@@ -462,6 +462,22 @@ class FSDP3Communication:
         for group, key, ag, label in (() if self.native.ce_ag else gathers):
             requests.append((group, MultimemTask(*ag, None, label), None, key))
 
+        # External event nodes timestamp the complete local operations, including
+        # waits for peer readiness. Never insert events inside the CE copy loop.
+        timing = None
+        if (ce_gathers and pending and os.getenv("FSDP3_CE_TIMING_DIR")
+                and torch.cuda.is_current_stream_capturing()):
+            proxy = self.native.proxy
+            if proxy is None or len(ce_gathers) != 1 or len(pending) != 1:
+                raise RuntimeError("Timing requires a single proxy AG/RS pair")
+            if not hasattr(proxy, "timings"):
+                proxy.timings = []
+                proxy.timing_dir = Path(os.environ["FSDP3_CE_TIMING_DIR"])
+                proxy.timing_rank = dist.get_rank()
+            timing = [torch.cuda.Event(enable_timing=True, external=True) for _ in range(4)]
+            src = ce_gathers[0][2][0]
+            proxy.timings.append((src.nbytes, pending[0].shard.nbytes, timing))
+
         # Fork after inputs are ready but before launching the paired RS.
         # Use one stable AG stream even for unpaired proxy calls.
         parallel = bool(ce_gathers and self.ce_stream is not None)
@@ -470,6 +486,8 @@ class FSDP3Communication:
 
         # A FIFO borrows one communicator's windows and barrier slots. Never
         # reorder requests to coalesce disjoint runs of the same communicator.
+        if timing:
+            timing[0].record(self.stream)
         gate = self.launch_first
         for group, run in groupby(requests, key=lambda request: request[0]):
             batch = list(run)
@@ -490,13 +508,19 @@ class FSDP3Communication:
                     # the grid on the communication stream, independent of add_.
                     pipeline._track_bucket_gather(key, queue.finished)
 
+        if timing:
+            timing[1].record(self.stream)
         if ce_gathers:
             stream = self.ce_stream if parallel else self.stream
             with torch.cuda.stream(stream):
+                if timing:
+                    timing[2].record(stream)
                 for group, key, ag, label in ce_gathers:
                     with torch.cuda.nvtx.range(label):
                         self.native.launch(group, stream, None, ag=ag)
                     pipeline._track_bucket_gather(key, stream.record_event())
+                if timing:
+                    timing[3].record(stream)
             if parallel:
                 # Protect window reuse by the next batch. No per-copy waits.
                 self.stream.wait_stream(stream)
