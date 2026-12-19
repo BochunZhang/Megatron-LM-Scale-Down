@@ -1105,6 +1105,15 @@ def validate_args(args, defaults={}):
         if "optimizer" in args.fsdp_cpu_offload and args.use_precision_aware_optimizer:
             raise ValueError("Megatron-FSDP optimizer offload requires MCore-owned main weights.")
 
+    if args.fsdp3_enable_copy_engine_multimem_allgather_granularity and not args.fsdp3_enable_copy_engine_multimem_allgather:
+        raise ValueError("CE multicast granularity requires --fsdp3-enable-copy-engine-multimem-allgather")
+    if args.fsdp3_enable_copy_engine_multimem_allgather:
+        if (args.fsdp3_ag_rs_overlap or args.fsdp3_ag_warps or args.fsdp3_rs_warps
+                or args.fsdp3_enable_qos_tensor_parallel_awareness or args.fsdp3_launch_comm_first):
+            raise ValueError("CE multicast AG requires serial persistent RS")
+        args.fsdp3_persistent_kernel_rs_ag = True
+        os.environ["NCCL_CE_MC_SELF_IMPORT"] = "1"
+
     if args.fsdp3_ag_warps or args.fsdp3_rs_warps:
         if min(args.fsdp3_ag_warps, args.fsdp3_rs_warps) <= 0 or args.fsdp3_ag_warps + args.fsdp3_rs_warps != 16:
             raise ValueError("FSDP3 AG and RS warps must be positive and sum to 16")
@@ -3603,6 +3612,24 @@ def _add_experimental_args(parser):
         default=False,
         help="Queue FSDP-3 reductions before gathers in a persistent multimem kernel. "
         "Accumulate each gradient shard on a separate stream once its reduction completes.",
+    )
+    def ce_copy_bytes(value: str) -> int:
+        match = re.fullmatch(r"([1-9][0-9]*)(KiB|MiB|GiB)?", value, re.IGNORECASE)
+        if not match:
+            raise argparse.ArgumentTypeError("Expected positive bytes or a size such as 32MiB")
+        shift = {"": 0, "kib": 10, "mib": 20, "gib": 30}[(match[2] or "").lower()]
+        size = int(match[1]) << shift
+        if size >= 2**63:
+            raise argparse.ArgumentTypeError("CE granularity exceeds signed 64-bit range")
+        return size
+
+    group.add_argument(
+        "--fsdp3-enable-copy-engine-multimem-allgather", action="store_true",
+        help="Use CE multicast AG after persistent RS (requires persistent NCCL v4).",
+    )
+    group.add_argument(
+        "--fsdp3-enable-copy-engine-multimem-allgather-granularity", type=ce_copy_bytes, default=0,
+        help="Maximum bytes per CE copy, e.g. 32MiB. Omit for one copy per shard.",
     )
     group.add_argument("--fsdp3-ag-warps", type=int, default=0, help="AG warps per mixed FSDP3 CTA")
     group.add_argument("--fsdp3-rs-warps", type=int, default=0, help="RS warps per mixed FSDP3 CTA")

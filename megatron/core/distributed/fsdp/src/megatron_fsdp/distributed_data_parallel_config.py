@@ -96,6 +96,12 @@ class DistributedDataParallelConfig:
     fsdp3_persistent_kernel_rs_ag: bool = False
     """Queue FSDP-3 multimem tasks, issuing reductions before gathers and accumulating on RS completion."""
 
+    fsdp3_enable_copy_engine_multimem_allgather: bool = False
+    """Use multicast CE copies after serial persistent reductions."""
+
+    fsdp3_enable_copy_engine_multimem_allgather_granularity: int = 0
+    """Maximum bytes per copy. Zero means one copy of the entire local shard."""
+
     fsdp3_ag_warps: int = 0
     """AG warps per CTA in mixed batches. Set both counts to zero for legacy scheduling."""
 

@@ -31,6 +31,14 @@ def test_flags():
     ]:
         assert args.fsdp3_persistent_kernel_rs_ag is False
         assert args.fsdp3_launch_comm_first is False
+        assert not args.fsdp3_enable_copy_engine_multimem_allgather
+        assert args.fsdp3_enable_copy_engine_multimem_allgather_granularity == 0
+    flag = "--fsdp3-enable-copy-engine-multimem-allgather"
+    assert parser.parse_args([flag]).fsdp3_enable_copy_engine_multimem_allgather
+    parsed = parser.parse_args([flag, flag + "-granularity", "32MiB"])
+    assert parsed.fsdp3_enable_copy_engine_multimem_allgather_granularity == 32 << 20
+    with pytest.raises(SystemExit):
+        parser.parse_args([flag, flag + "-granularity", "0"])
     args = parser.parse_args(["--fsdp3-persistent-kernel-rs-ag", "--fsdp3-launch-comm-first"])
     assert args.fsdp3_persistent_kernel_rs_ag and args.fsdp3_launch_comm_first
 
@@ -206,7 +214,7 @@ def _setup(monkeypatch, *, persistent=True, launch=True, split=False, average=Fa
         queue.wait.side_effect = wait
         return queue
 
-    native = SimpleNamespace(launch=submit, enqueue=enqueue)
+    native = SimpleNamespace(launch=submit, enqueue=enqueue, ce_ag=False)
     monkeypatch.setattr(comm, "_NativeCollectives", Mock(return_value=native))
 
     def record():
@@ -402,6 +410,12 @@ def test_native_buffers_and_events():
             buf.record_stream.assert_called_once_with(args[1])
     native.launch(*args, ag=ag)
     native.launch(*args, rs=rs)
+    native.ce_multicast = native.ce_ag = True
+    native.lib.ncclMultimemCeAllGather.return_value = 0
+    for size in (0, 32 << 20):
+        native.ce_bytes = size
+        native.launch(group, args[1], None, ag=ag)
+        native.lib.ncclMultimemCeAllGather.assert_called_with(1, 2, 128, size, 17, 50)
     for fn in [native.lib.ncclAllGatherConfig, native.lib.ncclReduceScatterConfig]:
         cfg = ctypes.cast(fn.call_args.args[-1], ctypes.POINTER(comm._CollConfig)).contents
         assert cfg.launchCompletionEvent == 54 and cfg.magic == 0xCAFEBEEF

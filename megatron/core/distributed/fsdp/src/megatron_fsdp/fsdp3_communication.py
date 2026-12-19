@@ -76,10 +76,13 @@ class _NativeCollectives:
 
     options = MultimemOptions()
     plan_entry_size = 0
+    ce_ag = False
+    ce_multicast = False
 
     def __init__(
         self, *, persistent: bool, launch_first: bool, overlap: bool = False, qos: bool = False,
         ag_warps: int = 0, rs_warps: int = 0,
+        ce_multicast: bool = False, ce_bytes: int = 0,
     ) -> None:
         lib = self.lib = _loaded_nccl()
         override = os.environ.get("NCCL_SYM_CTAS") if persistent else None
@@ -100,7 +103,18 @@ class _NativeCollectives:
         lib.ncclGetErrorString.restype = ct.c_char_p
         lib.ncclAllGatherConfig.argtypes = [*ag, ptr, ptr, ct.POINTER(_CollConfig)]
         lib.ncclReduceScatterConfig.argtypes = [*rs, ptr, ptr, ct.POINTER(_CollConfig)]
-        self.ce_ag = os.environ.get("FSDP3_CE_AG") == "1"
+        if not 0 <= ce_bytes < 2**63 or (ce_bytes and not ce_multicast):
+            raise ValueError("Invalid CE multicast granularity")
+        self.ce_multicast = ce_multicast
+        self.ce_bytes = ce_bytes
+        self.ce_ag = ce_multicast or os.environ.get("FSDP3_CE_AG") == "1"
+        if ce_multicast:
+            if os.environ.get("NCCL_CE_MC_SELF_IMPORT") != "1":
+                raise RuntimeError("Enable NCCL_CE_MC_SELF_IMPORT=1 before communicator creation")
+            if not hasattr(lib, "ncclMultimemCeAllGather"):
+                raise RuntimeError("CE multicast requires persistent NCCL v4")
+            lib.ncclMultimemCeAllGather.argtypes = [ptr, ptr, ct.c_size_t, ct.c_size_t, ptr, ptr]
+            lib.ncclMultimemCeAllGather.restype = ct.c_int
         if self.ce_ag and (not persistent or launch_first or overlap or qos):
             raise ValueError("CE AG requires serial persistent RS without launch events or QoS")
         if persistent:
@@ -195,7 +209,10 @@ class _NativeCollectives:
         config = _CollConfig(handle)
         if ag_args and self.ce_ag:
             config.CTAPolicy = 0x02  # NCCL_CTA_POLICY_ZERO, verify CE eligibility in the trace.
-        result = fn(*(ag_args or rs_args), comm, stream.cuda_stream, ct.byref(config))
+        if ag_args and self.ce_multicast:
+            result = lib.ncclMultimemCeAllGather(*ag_args[:3], self.ce_bytes, comm, stream.cuda_stream)
+        else:
+            result = fn(*(ag_args or rs_args), comm, stream.cuda_stream, ct.byref(config))
         if result:
             raise RuntimeError(
                 f"FSDP3 NCCL submission failed ({result}): {lib.ncclGetErrorString(result)!r}"
@@ -257,6 +274,8 @@ class FSDP3Communication:
             ag_warps=cfg.fsdp3_ag_warps,
             rs_warps=cfg.fsdp3_rs_warps,
             qos=cfg.fsdp3_enable_qos_tensor_parallel_awareness,
+            ce_multicast=cfg.fsdp3_enable_copy_engine_multimem_allgather,
+            ce_bytes=cfg.fsdp3_enable_copy_engine_multimem_allgather_granularity,
         )
         if cfg.megatron_fsdp_cuda_graph_mode:
             self.native.plan_entry_size = bind_multimem_plan(self.native.lib)
