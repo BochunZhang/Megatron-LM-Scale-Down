@@ -387,6 +387,11 @@ class FSDP3Communication:
         if cfg.megatron_fsdp_cuda_graph_mode:
             self.native.plan_entry_size = bind_multimem_plan(self.native.lib)
         self.stream = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
+        self.ce_stream = None
+        if os.environ.get("FSDP3_DIRECT_CE_OVERLAP") == "1":
+            if not self.native.ce_multicast or self.native.proxy_dir:
+                raise ValueError("CE stream overlap requires direct multicast")
+            self.ce_stream = torch.cuda.Stream(priority=self.stream.priority)
         self.accumulation_stream = torch.cuda.Stream() if self.persistent else None
         self.started = None
         if self.launch_first or self.persistent:
@@ -457,6 +462,12 @@ class FSDP3Communication:
         for group, key, ag, label in (() if self.native.ce_ag else gathers):
             requests.append((group, MultimemTask(*ag, None, label), None, key))
 
+        # Fork after inputs are ready but before launching the paired RS.
+        # Unpaired AGs stay ordered on the original stream.
+        parallel = bool(ce_gathers and pending and self.ce_stream is not None)
+        if parallel:
+            self.ce_stream.wait_stream(self.stream)
+
         # A FIFO borrows one communicator's windows and barrier slots. Never
         # reorder requests to coalesce disjoint runs of the same communicator.
         gate = self.launch_first
@@ -479,12 +490,16 @@ class FSDP3Communication:
                     # the grid on the communication stream, independent of add_.
                     pipeline._track_bucket_gather(key, queue.finished)
 
-        # The communication stream orders every RS grid before the CE copies.
-        # Keep per-bucket readiness after AG, independent of gradient accumulation.
-        for group, key, ag, label in ce_gathers:
-            with torch.cuda.nvtx.range(label):
-                self._submit(group, compute, ag=ag)
-            pipeline._track_bucket_gather(key, self.stream.record_event())
+        if ce_gathers:
+            stream = self.ce_stream if parallel else self.stream
+            with torch.cuda.stream(stream):
+                for group, key, ag, label in ce_gathers:
+                    with torch.cuda.nvtx.range(label):
+                        self.native.launch(group, stream, None, ag=ag)
+                    pipeline._track_bucket_gather(key, stream.record_event())
+            if parallel:
+                # Protect window reuse by the next batch. No per-copy waits.
+                self.stream.wait_stream(stream)
 
     def flush(self) -> None:
         """Submit RS-only work at the backward tail or before buffer reuse."""
