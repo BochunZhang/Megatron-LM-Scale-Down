@@ -733,3 +733,30 @@ def test_six_ctas_only_for_serial_multimem(monkeypatch):
     assert comm._NativeCollectives(persistent=True, launch_first=False).ctas == 6
     with pytest.raises(ValueError, match="four CTAs per direction"):
         comm._NativeCollectives(persistent=True, launch_first=False, overlap=True)
+
+
+def test_ce_proxy_auto_selects_hopper_only(tmp_path, monkeypatch):
+    monkeypatch.delenv("FSDP3_CE_BACKEND", raising=False)
+    monkeypatch.delenv("FSDP3_CE_PROXY_DIR", raising=False)
+    lib = SimpleNamespace(_name=str(tmp_path / "lib/libnccl.so.2"))
+    assert comm._ce_proxy_directory(lib, (10, 0)) is None
+    with pytest.raises(RuntimeError, match="Missing persistent CE"):
+        comm._ce_proxy_directory(lib, (9, 0))
+    directory = tmp_path / "ce-proxy"
+    directory.mkdir()
+    (directory / "libnccl_ce_proxy.so").touch()
+    (directory / "nccl-ce-worker").touch(mode=0o755)
+    assert comm._ce_proxy_directory(lib, (9, 0)) == directory.resolve()
+    monkeypatch.setenv("FSDP3_CE_BACKEND", "direct")
+    assert comm._ce_proxy_directory(lib, (9, 0)) is None
+
+
+def test_ce_proxy_receive_slot_reuse_during_capture(monkeypatch):
+    proxy = comm._CeProxy.__new__(comm._CeProxy)
+    buf = torch.empty(128, dtype=torch.bfloat16)
+    proxy.slots = {("weights", buf.dtype): buf}
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    view = proxy.get_tensor([64], buf.dtype, "weights")
+    assert view.data_ptr() == buf.data_ptr() and view.numel() == 64
+    with pytest.raises(RuntimeError, match="warmed up"):
+        proxy.get_tensor([129], buf.dtype, "weights")

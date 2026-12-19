@@ -72,6 +72,20 @@ def _loaded_nccl() -> ct.CDLL:
     return ct.CDLL(libraries.pop(), mode=os.RTLD_NOLOAD | os.RTLD_NOW)
 
 
+def _ce_proxy_directory(lib, capability):
+    """Choose the proxy only on Hopper. Keep explicit direct mode for A/B runs."""
+    mode = os.environ.get("FSDP3_CE_BACKEND", "auto")
+    if mode not in ("auto", "direct", "proxy"):
+        raise ValueError("FSDP3_CE_BACKEND must be auto, direct or proxy")
+    if mode == "direct" or (mode == "auto" and capability != (9, 0)):
+        return None
+    default = Path(lib._name).resolve().parent.parent / "ce-proxy"
+    directory = Path(os.environ.get("FSDP3_CE_PROXY_DIR", default)).resolve()
+    if not (directory / "libnccl_ce_proxy.so").is_file() or not os.access(directory / "nccl-ce-worker", os.X_OK):
+        raise RuntimeError(f"Missing persistent CE companion in {directory}. Build it or set FSDP3_CE_PROXY_DIR.")
+    return directory
+
+
 class _CeProxy:
     """One static single-node DP group. Only rank zero delegates to a child."""
 
@@ -90,6 +104,9 @@ class _CeProxy:
         ptr, word = ct.c_void_p, ct.c_size_t
         api.ncclCeProxyCreate.argtypes = [ct.c_int, ct.c_int, ptr, ct.c_char_p]
         api.ncclCeProxyCreate.restype = ptr
+        self.slots = {}
+        api.ncclCeProxyAllocate.argtypes = [ptr, word]
+        api.ncclCeProxyAllocate.restype = ptr
         api.ncclCeProxyGather.argtypes = [ptr, ptr, ptr, word, word, ptr, ct.c_bool]
         api.ncclCeProxyGraph.argtypes = [ptr, ct.c_int, word]
         api.ncclCeProxyDestroy.argtypes = [ptr]
@@ -107,6 +124,28 @@ class _CeProxy:
             uid.raw = store.get(key)
         self.handle = api.ncclCeProxyCreate(size, rank, uid, os.fsencode(Path(directory) / "nccl-ce-worker"))
         atexit.register(api.ncclCeProxyDestroy, self.handle)
+
+    def get_tensor(self, tensor_shape, dtype, name, mem_alloc_context=None):
+        """Supply MaxPool with a stable zero-copy view of a B-owned receive slot."""
+        # Do not allocate through the training NCCL pool. Only B registers this
+        # memory. The native session retains both mappings until all graphs drain.
+        size = torch.Size(tensor_shape).numel()
+        key = (name, dtype)
+        tensor = self.slots.get(key)
+        if tensor is None or tensor.numel() < size:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(f"CE slot {name} must be warmed up before capture")
+            device = torch.device("cuda", torch.cuda.current_device())
+            nbytes = size * dtype.itemsize
+            address = self.api.ncclCeProxyAllocate(self.handle, nbytes)
+            if not address:
+                raise RuntimeError(f"Failed to allocate CE output {name}")
+            storage = torch._C._construct_storage_from_data_pointer(address, device, nbytes)
+            tensor = torch.empty(0, dtype=dtype, device=device).set_(storage, 0, (size,), (1,))
+            if tensor.data_ptr() != address:
+                raise RuntimeError("Megatron CE output must alias the native receive window")
+            self.slots[key] = tensor
+        return tensor[:size].view(*tensor_shape)
 
     def gather(self, group, stream, src, dst, size, chunk):
         from megatron.core.full_cuda_graph import FullCudaGraphWrapper
@@ -170,10 +209,8 @@ class _NativeCollectives:
         self.ce_multicast = ce_multicast
         self.ce_bytes = ce_bytes
         self.ce_ag = ce_multicast or os.environ.get("FSDP3_CE_AG") == "1"
-        self.proxy_dir = os.environ.get("FSDP3_CE_PROXY_DIR")
-        if self.proxy_dir and not ce_multicast:
-            raise ValueError("CE proxy requires multicast AG")
         if ce_multicast:
+            self.proxy_dir = _ce_proxy_directory(lib, torch.cuda.get_device_capability())
             if os.environ.get("NCCL_CE_MC_SELF_IMPORT") != "1":
                 raise RuntimeError("Enable NCCL_CE_MC_SELF_IMPORT=1 before communicator creation")
             if not hasattr(lib, "ncclMultimemCeAllGather"):
@@ -276,9 +313,7 @@ class _NativeCollectives:
             config.CTAPolicy = 0x02  # NCCL_CTA_POLICY_ZERO, verify CE eligibility in the trace.
         if ag_args and self.proxy_dir and self.ce_multicast:
             if self.proxy is None:
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError("Warm up CE proxy before graph capture")
-                self.proxy = _CeProxy(lib, group, self.proxy_dir)
+                raise RuntimeError("CE proxy output allocator was not installed before gather")
             self.proxy.gather(group, stream, *ag_args[:3], self.ce_bytes)
             return
         if ag_args and self.ce_multicast:
@@ -469,6 +504,21 @@ class FSDP3Communication:
                 pipeline.bucket_can_be_released[key] = False
                 pipeline.recycle_unused_buckets()
                 weights = pipeline.get_fsdp_buffer(bucket_id, bwd)
+                if self.can_fuse and getattr(self.native, "proxy_dir", None):
+                    allocator = weights.temporary_bucket_allocator
+                    if not hasattr(allocator, "memory_buffer") or not allocator.fallback_to_persistent_buffer:
+                        raise RuntimeError("Hopper CE proxy requires MaxPool with persistent fallback slots")
+                    if self.native.proxy is None:
+                        if torch.cuda.is_current_stream_capturing():
+                            raise RuntimeError("Warm up CE proxy before graph capture")
+                        self.native.proxy = _CeProxy(
+                            self.native.lib, weights.data_parallel_group, self.native.proxy_dir
+                        )
+                    if weights.data_parallel_group is not self.native.proxy.group:
+                        raise RuntimeError("CE proxy supports only one DP group")
+                    if allocator.memory_buffer not in (None, self.native.proxy):
+                        raise RuntimeError("Cannot replace an existing custom FSDP memory buffer")
+                    allocator.memory_buffer = self.native.proxy
                 full = weights.fetch_bucket(set_param_data=True).data
                 ag = (weights.get_shard_from_local_buffer(), full)
                 label = pipeline.all_gather_nvtx_label([bucket_id], requested, bwd)

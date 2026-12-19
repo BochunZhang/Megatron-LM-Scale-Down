@@ -1112,6 +1112,8 @@ def validate_args(args, defaults={}):
                 or args.fsdp3_enable_qos_tensor_parallel_awareness or args.fsdp3_launch_comm_first):
             raise ValueError("CE multicast AG requires serial persistent RS")
         args.fsdp3_persistent_kernel_rs_ag = True
+        args.megatron_fsdp_max_pool_double_buffer = True
+        args.fsdp_db_use_persist_buf_on_alloc_fail = True
         os.environ["NCCL_CE_MC_SELF_IMPORT"] = "1"
 
     if args.fsdp3_ag_warps or args.fsdp3_rs_warps:
