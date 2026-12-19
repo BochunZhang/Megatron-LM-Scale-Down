@@ -388,9 +388,9 @@ class FSDP3Communication:
             self.native.plan_entry_size = bind_multimem_plan(self.native.lib)
         self.stream = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
         self.ce_stream = None
-        if os.environ.get("FSDP3_DIRECT_CE_OVERLAP") == "1":
-            if not self.native.ce_multicast or self.native.proxy_dir:
-                raise ValueError("CE stream overlap requires direct multicast")
+        if os.environ.get("FSDP3_CE_STREAM_OVERLAP") == "1":
+            if not self.native.ce_multicast:
+                raise ValueError("CE stream overlap requires multicast")
             self.ce_stream = torch.cuda.Stream(priority=self.stream.priority)
         self.accumulation_stream = torch.cuda.Stream() if self.persistent else None
         self.started = None
@@ -463,8 +463,8 @@ class FSDP3Communication:
             requests.append((group, MultimemTask(*ag, None, label), None, key))
 
         # Fork after inputs are ready but before launching the paired RS.
-        # Unpaired AGs stay ordered on the original stream.
-        parallel = bool(ce_gathers and pending and self.ce_stream is not None)
+        # Use one stable AG stream even for unpaired proxy calls.
+        parallel = bool(ce_gathers and self.ce_stream is not None)
         if parallel:
             self.ce_stream.wait_stream(self.stream)
 
