@@ -285,6 +285,8 @@ class FullCudaGraphWrapper:
                 FullCudaGraphWrapper.result[training_str] = self._run_with_plans(
                     storage, *args, **kwargs
                 )
+            if hasattr(storage.graph, "_ce_proxy"):
+                storage.graph._ce_proxy.finish_capture(storage.graph)
             storage.upload()
             torch.cuda.synchronize()
             torch.distributed.barrier()
@@ -294,7 +296,10 @@ class FullCudaGraphWrapper:
             FullCudaGraphWrapper.result[training_str] = self._run_with_plans(storage, *args, **kwargs)
             self._plan_bytes[training_str] = max(self._plan_bytes.get(training_str, 0), storage.used)
         else:
-            FullCudaGraphWrapper.cuda_graph[training_str].replay()
+            graph = FullCudaGraphWrapper.cuda_graph[training_str]
+            if hasattr(graph, "_ce_proxy"):
+                graph._ce_proxy.replay(graph)
+            graph.replay()
         self.next_iter(training_str)
         return FullCudaGraphWrapper.result[training_str]
 

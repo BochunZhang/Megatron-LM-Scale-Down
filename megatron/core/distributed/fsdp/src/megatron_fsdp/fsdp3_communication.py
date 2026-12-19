@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes as ct
 import os
 from dataclasses import dataclass
@@ -71,6 +72,65 @@ def _loaded_nccl() -> ct.CDLL:
     return ct.CDLL(libraries.pop(), mode=os.RTLD_NOLOAD | os.RTLD_NOW)
 
 
+class _CeProxy:
+    """One static single-node DP group. Only rank zero delegates to a child."""
+
+    def __init__(self, lib, group, directory):
+        size, rank = group.size(), group.rank()
+        if (
+            size not in (4, 8)
+            or size != dist.get_world_size()
+            or size != torch.cuda.device_count()
+            or rank != dist.get_rank()
+            or rank != torch.cuda.current_device()
+        ):
+            raise RuntimeError("CE proxy requires one node, TP=PP=CP=1 and identity DP rank mapping")
+        self.group = group
+        self.api = api = ct.CDLL(str(Path(directory) / "libnccl_ce_proxy.so"))
+        ptr, word = ct.c_void_p, ct.c_size_t
+        api.ncclCeProxyCreate.argtypes = [ct.c_int, ct.c_int, ptr, ct.c_char_p]
+        api.ncclCeProxyCreate.restype = ptr
+        api.ncclCeProxyGather.argtypes = [ptr, ptr, ptr, word, word, ptr, ct.c_bool]
+        api.ncclCeProxyGraph.argtypes = [ptr, ct.c_int, word]
+        api.ncclCeProxyDestroy.argtypes = [ptr]
+        for fn in (api.ncclCeProxyGather, api.ncclCeProxyGraph, api.ncclCeProxyDestroy):
+            fn.restype = None
+        # Rendezvous through the run-scoped store, without copying tensors to CPU.
+        store = dist.distributed_c10d._get_default_store()
+        key = "fsdp3-ce-proxy-v4-unique-id"
+        uid = ct.create_string_buffer(128)
+        if rank == 0:
+            if lib.ncclGetUniqueId(ct.byref(uid)):
+                raise RuntimeError("ncclGetUniqueId failed for CE proxy")
+            store.set(key, uid.raw)
+        else:
+            uid.raw = store.get(key)
+        self.handle = api.ncclCeProxyCreate(size, rank, uid, os.fsencode(Path(directory) / "nccl-ce-worker"))
+        atexit.register(api.ncclCeProxyDestroy, self.handle)
+
+    def gather(self, group, stream, src, dst, size, chunk):
+        from megatron.core.full_cuda_graph import FullCudaGraphWrapper
+
+        if group is not self.group:
+            raise RuntimeError("CE proxy cannot switch process groups")
+        storage = FullCudaGraphWrapper.active_plan_storage
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing:
+            if storage is None or storage.graph is None:
+                raise RuntimeError("CE proxy supports only full iteration capture")
+            storage.streams.add(stream)
+            if not hasattr(storage.graph, "_ce_proxy"):
+                storage.graph._ce_proxy = self
+                self.api.ncclCeProxyGraph(self.handle, 0, id(storage.graph))
+        self.api.ncclCeProxyGather(self.handle, src, dst, size, chunk, stream.cuda_stream, capturing)
+
+    def finish_capture(self, graph):
+        self.api.ncclCeProxyGraph(self.handle, 1, id(graph))
+
+    def replay(self, graph):
+        self.api.ncclCeProxyGraph(self.handle, 2, id(graph))
+
+
 class _NativeCollectives:
     """Borrow PyTorch communicators and their existing symmetric memory registrations."""
 
@@ -78,6 +138,8 @@ class _NativeCollectives:
     plan_entry_size = 0
     ce_ag = False
     ce_multicast = False
+    proxy_dir = None
+    proxy = None
 
     def __init__(
         self, *, persistent: bool, launch_first: bool, overlap: bool = False, qos: bool = False,
@@ -108,6 +170,9 @@ class _NativeCollectives:
         self.ce_multicast = ce_multicast
         self.ce_bytes = ce_bytes
         self.ce_ag = ce_multicast or os.environ.get("FSDP3_CE_AG") == "1"
+        self.proxy_dir = os.environ.get("FSDP3_CE_PROXY_DIR")
+        if self.proxy_dir and not ce_multicast:
+            raise ValueError("CE proxy requires multicast AG")
         if ce_multicast:
             if os.environ.get("NCCL_CE_MC_SELF_IMPORT") != "1":
                 raise RuntimeError("Enable NCCL_CE_MC_SELF_IMPORT=1 before communicator creation")
@@ -209,6 +274,13 @@ class _NativeCollectives:
         config = _CollConfig(handle)
         if ag_args and self.ce_ag:
             config.CTAPolicy = 0x02  # NCCL_CTA_POLICY_ZERO, verify CE eligibility in the trace.
+        if ag_args and self.proxy_dir and self.ce_multicast:
+            if self.proxy is None:
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("Warm up CE proxy before graph capture")
+                self.proxy = _CeProxy(lib, group, self.proxy_dir)
+            self.proxy.gather(group, stream, *ag_args[:3], self.ce_bytes)
+            return
         if ag_args and self.ce_multicast:
             result = lib.ncclMultimemCeAllGather(*ag_args[:3], self.ce_bytes, comm, stream.cuda_stream)
         else:
