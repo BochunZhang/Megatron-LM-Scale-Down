@@ -7,6 +7,7 @@ from __future__ import annotations
 import csv
 import ctypes as ct
 import json
+import os
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -364,6 +365,25 @@ class MultimemGraphBatch(MultimemQueue):
         descriptors = [task.descriptor(group, stream) for task in tasks]
         prefix = self._split(tasks, descriptors)
         ag_cycles = options.ag_cycles_for_batch(prefix)
+        # Record host descriptors once during capture, outside timed graph replays.
+        path = os.getenv("FSDP3_PLAN_LOG")
+        if path and group.rank() == 0:
+            record = {
+                "ctas_per_direction": ctas,
+                "rs_prefix": prefix,
+                "tasks": [
+                    {
+                        "direction": "RS" if d.kind else "AG",
+                        "dtype": str(t.send.dtype),
+                        "shard_bytes": d.count * t.send.element_size(),
+                        "pause": options.rs_cycles if d.kind else ag_cycles,
+                    }
+                    for t, d in zip(tasks, descriptors)
+                ],
+            }
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            with Path(path).open("a", encoding="utf-8") as log:
+                log.write(json.dumps(record) + "\n")
         batch = (_PlanTask * len(tasks))(
             *(
                 _PlanTask(d, options.rs_cycles if d.kind else ag_cycles, int(options.qos))
