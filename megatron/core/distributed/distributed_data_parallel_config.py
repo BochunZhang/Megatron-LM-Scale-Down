@@ -183,6 +183,9 @@ class DistributedDataParallelConfig:
     fsdp3_enable_qos_tensor_parallel_awareness: bool = False
     """Pause persistent multimem issue while TE TP Userbuffers communication is active."""
 
+    fsdp3_strong_sync: bool = False
+    """Drain local streams and synchronize all ranks before each FSDP3 layer hook."""
+
     fsdp3_launch_comm_first: bool = False
     """Wait for the FSDP-3 communication grid launch before submitting compute."""
 

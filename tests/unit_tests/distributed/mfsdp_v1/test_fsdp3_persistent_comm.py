@@ -31,8 +31,10 @@ def test_flags():
     ]:
         assert args.fsdp3_persistent_kernel_rs_ag is False
         assert args.fsdp3_launch_comm_first is False
+        assert args.fsdp3_strong_sync is False
         assert not args.fsdp3_enable_copy_engine_multimem_allgather
         assert args.fsdp3_enable_copy_engine_multimem_allgather_granularity == 0
+    assert parser.parse_args(["--fsdp3-strong-sync"]).fsdp3_strong_sync
     flag = "--fsdp3-enable-copy-engine-multimem-allgather"
     assert parser.parse_args([flag]).fsdp3_enable_copy_engine_multimem_allgather
     parsed = parser.parse_args([flag, flag + "-granularity", "32MiB"])
@@ -798,3 +800,50 @@ def test_no_overlap_rejects_incompatible_modes(monkeypatch):
         _setup(monkeypatch, persistent=False, launch=False, no_overlap=True)
     with pytest.raises(ValueError, match="requires a serial persistent"):
         _setup(monkeypatch, launch=True, no_overlap=True)
+
+
+@pytest.mark.parametrize("enabled,no_overlap", [(False, False), (True, False), (True, True)])
+def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap):
+    """Exercise real layer hooks with simulated device drain and rank rendezvous."""
+    root = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)).requires_grad_(False)
+    cfg = config.DistributedDataParallelConfig(
+        fsdp3_strong_sync=enabled, fsdp3_no_overlap=no_overlap, keep_fp8_transpose_cache=True
+    )
+    model = Mock(
+        module=root,
+        fsdp_unit_modules=[torch.nn.Linear],
+        ddp_config=cfg,
+        data_parallel_sharding_strategy="optim_grads_params",
+        enable_fine_grained_param_gather_hook=False,
+        enable_fine_grained_param_gather_backward_hook=False,
+        _release_unit_params_after_use=False,
+        forward_hooks={},
+        forward_pre_hooks={},
+        backward_pre_hooks={},
+        grad_acc_hooks={},
+        microbatch_count=0,
+    )
+    model.named_modules.return_value = []
+    model.param_and_grad_buffer.parameter_groups = []
+    model.param_and_grad_buffer.param_to_param_group = dict(zip(root.parameters(), range(4)))
+    group = model.dist_index.get_dp_group.return_value
+    group.size.return_value = 4
+    events = []
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("drain"))
+    monkeypatch.setattr(
+        torch.distributed, "barrier", lambda group, device_ids: events.append((group, device_ids))
+    )
+
+    def gather(params, **kwargs):
+        if params:
+            events.append("backward" if kwargs.get("bwd") else "forward")
+
+    model.all_gather_and_wait_parameters_ready.side_effect = gather
+    for module in root.modules():
+        module._training_state = fsdp.TrainingState.IDLE
+    fsdp.MegatronFSDP._register_fsdp_hooks(model, root)
+    root(torch.ones(1, 2, requires_grad=True)).sum().backward()
+    gate = ["drain", (group, [2])] if enabled else []
+    assert events == (gate + ["forward"]) * 2 + (gate + ["backward"]) * 2

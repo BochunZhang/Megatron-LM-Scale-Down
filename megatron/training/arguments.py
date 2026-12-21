@@ -1127,7 +1127,7 @@ def validate_args(args, defaults={}):
     ):
         raise ValueError("FSDP3 TP QoS requires TP > 1, sequence parallelism and TP overlap.")
 
-    if args.fsdp3_persistent_kernel_rs_ag or args.fsdp3_launch_comm_first:
+    if args.fsdp3_persistent_kernel_rs_ag or args.fsdp3_launch_comm_first or args.fsdp3_strong_sync:
         if not args.use_megatron_fsdp or args.data_parallel_sharding_strategy != "optim_grads_params":
             raise ValueError("FSDP3 communication flags require Megatron FSDP with optim_grads_params.")
         if args.fsdp3_persistent_kernel_rs_ag and args.fsdp3_all_gather_after_previous_layer_gradient_accumulation:
@@ -3644,6 +3644,11 @@ def _add_experimental_args(parser):
         "--fsdp3-enable-qos-tensor-parallel-awareness",
         action="store_true",
         help="Pause persistent AG and RS during TE Userbuffers communication (requires patched TE and NCCL).",
+    )
+    group.add_argument(
+        "--fsdp3-strong-sync",
+        action="store_true",
+        help="Synchronize all GPUs before each forward/backward FSDP3 layer (eager profiling only).",
     )
     group.add_argument(
         "--fsdp3-launch-comm-first",

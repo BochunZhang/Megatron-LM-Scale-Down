@@ -662,6 +662,25 @@ class MegatronFSDP(torch.nn.Module):
         shard model parameters.
         """
         fsdp_unit_modules = self.fsdp_unit_modules
+        sync_group = None
+        if self.ddp_config.fsdp3_strong_sync:
+            if (
+                self.data_parallel_sharding_strategy != "optim_grads_params"
+                or self.ddp_config.megatron_fsdp_cuda_graph_mode
+                or self.enable_fine_grained_param_gather_backward_hook
+                or not any(isinstance(m, tuple(fsdp_unit_modules)) for m in root_module.modules())
+            ):
+                raise ValueError("fsdp3_strong_sync requires eager FSDP3 with layer-level hooks")
+            sync_group = self.dist_index.get_dp_group()
+            if sync_group is None or sync_group.size() != torch.distributed.get_world_size():
+                raise ValueError("fsdp3_strong_sync requires one data parallel group spanning all GPUs")
+
+        def _sync_layer(module: nn.Module) -> None:
+            # Include previously submitted prefetch, RS and independent gradient adds.
+            # A barrier on the compute stream alone would miss outstanding side streams.
+            if sync_group is not None and isinstance(module, tuple(fsdp_unit_modules)):
+                torch.cuda.synchronize()
+                torch.distributed.barrier(group=sync_group, device_ids=[torch.cuda.current_device()])
 
         def _param_list_for_submodule_unshard(
             module: nn.Module, pass_direction: Literal["forward", "backward"]
@@ -892,6 +911,7 @@ class MegatronFSDP(torch.nn.Module):
 
         @torch.compiler.disable
         def _pre_forward_param_unshard(module: nn.Module, *unused):
+            _sync_layer(module)
             # Unshard the parameters before the forward pass.
             input_training_state = module._training_state
             fsdp_forward_prefetch = True
@@ -1020,6 +1040,7 @@ class MegatronFSDP(torch.nn.Module):
             Sub-module pre-backward hook to all-gather the module parameters
             before the backward pass.
             """
+            _sync_layer(module)
             # Set the module's training state to PRE_BACKWARD.
             for sub_module in module.modules():
                 sub_module._training_state = TrainingState.PRE_BACKWARD
