@@ -621,7 +621,8 @@ def test_invalid_warp_layout(ag, rs):
 
 
 @pytest.mark.parametrize("layout", [(), (8, 8)])
-def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch, layout):
+@pytest.mark.parametrize("first", [False, True])
+def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch, layout, first):
     from megatron.core.full_cuda_graph import FullCudaGraphWrapper, _GraphPlanStorage
 
     lib = Mock()
@@ -632,9 +633,12 @@ def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch, layou
     native.ctas = 2
     native.options = multimem.MultimemOptions(True, True, 16, 32, *layout)
     record = lib.ncclMultimemPlanRecordWarp if layout else lib.ncclMultimemPlanRecord
+    native.graph_launch_first = first
+    if first:
+        record = lib.ncclMultimemPlanRecordFirst
     record.return_value = 0
     assert native.options.warp_layout(0) == ()
-    native.plan_entry_size = multimem.bind_multimem_plan(lib)
+    native.plan_entry_size = multimem.bind_multimem_plan(lib, launch_first=first)
     native._comm = Mock(return_value=123)
     stream, accumulation, root = Mock(), Mock(), Mock()
     stream.cuda_stream = 77
@@ -657,10 +661,11 @@ def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch, layou
             task.send.data_ptr(), task.recv.data_ptr(), 64, 9, 0, kind
         )
         tasks.append(task)
-    batch = native.enqueue(object(), stream, None, tasks)
+    batch = native.enqueue(object(), stream, SimpleNamespace(cuda_event=91), tasks)
     args = record.call_args.args
     assert args[:4] == (123, None, 2, 1)
-    assert args[5:] == (2, host.data_ptr(), device.data_ptr(), 256, 77, *layout)
+    suffix = (*(layout or (0, 0)), 91) if first else layout
+    assert args[5:] == (2, host.data_ptr(), device.data_ptr(), 256, 77, *suffix)
     assert [(t.task.recv, t.pause_cycles, t.qos) for t in args[4]] == [
         (8192, 32, 1),
         (16384, 16, 1),

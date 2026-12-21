@@ -374,7 +374,7 @@ class MultimemQueue:
 class MultimemGraphBatch(MultimemQueue):
     """A single immutable HBM slice. All its tickets retire at the kernel boundary."""
 
-    def __init__(self, lib, ctas, options, streams, storage, stream, tasks, group, comm):
+    def __init__(self, lib, ctas, options, streams, storage, stream, tasks, group, comm, *, started=None):
         self.streams = streams
         self.lib = lib
         self.ctas = ctas
@@ -390,7 +390,12 @@ class MultimemGraphBatch(MultimemQueue):
         )
         host, device, size = storage
         layout = options.warp_layout(prefix)
-        record = lib.ncclMultimemPlanRecordWarp if layout else lib.ncclMultimemPlanRecord
+        if started is not None:
+            # Capture the startup edge separately from the completion event below.
+            record = lib.ncclMultimemPlanRecordFirst
+            layout = (*(layout or (0, 0)), started.cuda_event)
+        else:
+            record = lib.ncclMultimemPlanRecordWarp if layout else lib.ncclMultimemPlanRecord
         self.check(
             record(
                 comm, None, ctas, prefix, batch, len(tasks), host, device, size, stream.cuda_stream, *layout
@@ -407,7 +412,7 @@ class MultimemGraphBatch(MultimemQueue):
         """Graph storage is retained by the graph itself."""
 
 
-def bind_multimem_plan(lib: ct.CDLL) -> int:
+def bind_multimem_plan(lib: ct.CDLL, *, launch_first: bool = False) -> int:
     """Validate the capture ABI before starting training and return the HBM entry size."""
     ptr, u32 = ct.c_void_p, ct.c_uint32
     if not hasattr(lib, "ncclMultimemPlanRecord") or not hasattr(lib, "ncclMultimemPlanEntrySize"):
@@ -416,6 +421,13 @@ def bind_multimem_plan(lib: ct.CDLL) -> int:
         ptr, ptr, ct.c_int, u32, ct.POINTER(_PlanTask), u32, ptr, ptr, ct.c_size_t, ptr
     ]
     lib.ncclMultimemPlanRecord.restype = ct.c_int
+    if launch_first:
+        if not hasattr(lib, "ncclMultimemPlanRecordFirst"):
+            raise RuntimeError("Rebuild persistent NCCL with ncclMultimemPlanRecordFirst for graph launch waits")
+        lib.ncclMultimemPlanRecordFirst.argtypes = [
+            *lib.ncclMultimemPlanRecord.argtypes, u32, u32, ptr
+        ]
+        lib.ncclMultimemPlanRecordFirst.restype = ct.c_int
     lib.ncclMultimemPlanEntrySize.argtypes = []
     lib.ncclMultimemPlanEntrySize.restype = ct.c_size_t
     size = lib.ncclMultimemPlanEntrySize()

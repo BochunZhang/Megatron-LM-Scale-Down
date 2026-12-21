@@ -175,6 +175,7 @@ class _NativeCollectives:
 
     options = MultimemOptions()
     plan_entry_size = 0
+    graph_launch_first = False
     ce_ag = False
     ce_multicast = False
     proxy_dir = None
@@ -274,6 +275,7 @@ class _NativeCollectives:
                         self.lib, ctas, self.options, storage.streams, (*addresses, size),
                         stream, tasks, group,
                         self._comm(group, stream.device),
+                        started=event if self.graph_launch_first else None,
                     )
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("FSDP3 Plan capture requires FullCudaGraphWrapper")
@@ -382,8 +384,8 @@ class FSDP3Communication:
             raise ValueError(
                 "Persistent RS/AG owns gradient accumulation order. Disable separate gather ordering."
             )
-        if cfg.megatron_fsdp_cuda_graph_mode and (not self.persistent or self.launch_first):
-            raise ValueError("Full iteration FSDP3 requires persistent mode without launch events")
+        if cfg.megatron_fsdp_cuda_graph_mode and not self.persistent:
+            raise ValueError("Full iteration FSDP3 requires persistent mode")
         self.native = _NativeCollectives(
             persistent=self.persistent,
             launch_first=self.launch_first,
@@ -395,7 +397,10 @@ class FSDP3Communication:
             ce_bytes=cfg.fsdp3_enable_copy_engine_multimem_allgather_granularity,
         )
         if cfg.megatron_fsdp_cuda_graph_mode:
-            self.native.plan_entry_size = bind_multimem_plan(self.native.lib)
+            self.native.graph_launch_first = self.launch_first
+            self.native.plan_entry_size = bind_multimem_plan(
+                self.native.lib, launch_first=self.launch_first
+            )
         self.stream = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
         self.accumulation_stream = torch.cuda.Stream() if self.persistent else None
         self.started = None
