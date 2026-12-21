@@ -508,7 +508,7 @@ class FSDP3Communication:
         """Submit RS-only work at the backward tail or before buffer reuse."""
         if self.pending:
             compute = torch.cuda.current_stream()
-            if self.no_overlap and compute is not self.stream:
+            if (self.no_overlap or self.buffer.ddp_config.fsdp3_strong_sync) and compute is not self.stream:
                 # Eviction can flush a deferred RS after more compute was queued.
                 self.stream.wait_stream(compute)
             with torch.cuda.stream(self.stream):

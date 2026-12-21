@@ -666,21 +666,43 @@ class MegatronFSDP(torch.nn.Module):
         if self.ddp_config.fsdp3_strong_sync:
             if (
                 self.data_parallel_sharding_strategy != "optim_grads_params"
-                or self.ddp_config.megatron_fsdp_cuda_graph_mode
+                or self.ddp_config.fsdp_cpu_offload
+                or self.dist_index.use_hybrid_fsdp
                 or self.enable_fine_grained_param_gather_backward_hook
                 or not any(isinstance(m, tuple(fsdp_unit_modules)) for m in root_module.modules())
             ):
-                raise ValueError("fsdp3_strong_sync requires eager FSDP3 with layer-level hooks")
+                raise ValueError("fsdp3_strong_sync requires GPU-resident non-hybrid FSDP3 with layer-level hooks")
             sync_group = self.dist_index.get_dp_group()
             if sync_group is None or sync_group.size() != torch.distributed.get_world_size():
                 raise ValueError("fsdp3_strong_sync requires one data parallel group spanning all GPUs")
 
+            # Stable address across warmup, capture and replay. SUM of zeros needs no reset.
+            sync_token = torch.zeros(1, dtype=torch.float32, device=self.device)
+            sync_streams = [
+                self.side_stream_for_param_gather,
+                self.side_stream_for_buffer_copy_and_grad_accum,
+            ]
+            native = getattr(self.param_and_grad_buffer, "fsdp3_comm", None)
+            if native is not None:
+                sync_streams.append(native.stream)
+                if native.accumulation_stream is not None:
+                    sync_streams.append(native.accumulation_stream)
+
         def _sync_layer(module: nn.Module) -> None:
-            # Include previously submitted prefetch, RS and independent gradient adds.
-            # A barrier on the compute stream alone would miss outstanding side streams.
-            if sync_group is not None and isinstance(module, tuple(fsdp_unit_modules)):
-                torch.cuda.synchronize()
-                torch.distributed.barrier(group=sync_group, device_ids=[torch.cuda.current_device()])
+            if sync_group is None or not isinstance(module, tuple(fsdp_unit_modules)):
+                return
+            compute = torch.cuda.current_stream()
+            # Fork before joining so even an idle warmup stream belongs to this
+            # capture. wait_stream records a CUDA event and enqueues a device wait.
+            if torch.cuda.is_current_stream_capturing():
+                for stream in sync_streams:
+                    stream.wait_stream(compute)
+            for stream in sync_streams:
+                compute.wait_stream(stream)
+            # NCCL waits for compute. Its completion event gates compute and the
+            # next AG/RS forks without a host wait, even with NCCL blocking wait.
+            work = torch.distributed.all_reduce(sync_token, group=sync_group, async_op=True)
+            work.block_current_stream()
 
         def _param_list_for_submodule_unshard(
             module: nn.Module, pass_direction: Literal["forward", "backward"]

@@ -3648,7 +3648,7 @@ def _add_experimental_args(parser):
     group.add_argument(
         "--fsdp3-strong-sync",
         action="store_true",
-        help="Synchronize all GPUs before each forward/backward FSDP3 layer (eager profiling only).",
+        help="Synchronize GPUs with stream events and an all-reduce before each FSDP3 layer.",
     )
     group.add_argument(
         "--fsdp3-launch-comm-first",

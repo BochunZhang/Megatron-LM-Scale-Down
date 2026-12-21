@@ -184,7 +184,7 @@ class DistributedDataParallelConfig:
     """Pause persistent multimem issue while TE TP Userbuffers communication is active."""
 
     fsdp3_strong_sync: bool = False
-    """Drain local streams and synchronize all ranks before each FSDP3 layer hook."""
+    """Join FSDP streams and gate each layer on a GPU all-reduce across all ranks."""
 
     fsdp3_launch_comm_first: bool = False
     """Wait for the FSDP-3 communication grid launch before submitting compute."""

@@ -803,14 +803,19 @@ def test_no_overlap_rejects_incompatible_modes(monkeypatch):
 
 
 @pytest.mark.parametrize("enabled,no_overlap", [(False, False), (True, False), (True, True)])
-def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap):
-    """Exercise real layer hooks with simulated device drain and rank rendezvous."""
+@pytest.mark.parametrize("capture", [False, True])
+def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture):
+    """Exercise real layer hooks with simulated CUDA events and NCCL completion."""
     root = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)).requires_grad_(False)
     cfg = config.DistributedDataParallelConfig(
-        fsdp3_strong_sync=enabled, fsdp3_no_overlap=no_overlap, keep_fp8_transpose_cache=True
+        fsdp3_strong_sync=enabled,
+        fsdp3_no_overlap=no_overlap,
+        keep_fp8_transpose_cache=True,
+        megatron_fsdp_cuda_graph_mode=capture,
     )
     model = Mock(
         module=root,
+        device="cpu",
         fsdp_unit_modules=[torch.nn.Linear],
         ddp_config=cfg,
         data_parallel_sharding_strategy="optim_grads_params",
@@ -830,11 +835,32 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap):
     group.size.return_value = 4
     events = []
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("drain"))
-    monkeypatch.setattr(
-        torch.distributed, "barrier", lambda group, device_ids: events.append((group, device_ids))
-    )
+    model.dist_index.use_hybrid_fsdp = False
+    compute = Mock()
+    native = model.param_and_grad_buffer.fsdp3_comm
+    streams = [
+        model.side_stream_for_param_gather,
+        model.side_stream_for_buffer_copy_and_grad_accum,
+        native.stream,
+        native.accumulation_stream,
+    ]
+    for stream in streams:
+        stream.wait_stream.side_effect = lambda source: events.append(("fork", source))
+    compute.wait_stream.side_effect = lambda source: events.append(("join", source))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: compute)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capture)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: pytest.fail("host sync"))
+    monkeypatch.setattr(torch.distributed, "barrier", lambda **kwargs: pytest.fail("host barrier"))
+    tokens = []
+
+    def all_reduce(token, *, group, async_op):
+        assert async_op and group is model.dist_index.get_dp_group.return_value
+        assert token.shape == (1,) and token.dtype == torch.float32
+        tokens.append(token)
+        events.append("all-reduce")
+        return SimpleNamespace(block_current_stream=lambda: events.append("ready"))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
 
     def gather(params, **kwargs):
         if params:
@@ -845,5 +871,26 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap):
         module._training_state = fsdp.TrainingState.IDLE
     fsdp.MegatronFSDP._register_fsdp_hooks(model, root)
     root(torch.ones(1, 2, requires_grad=True)).sum().backward()
-    gate = ["drain", (group, [2])] if enabled else []
+    gate = []
+    if enabled:
+        assert len(tokens) == 4 and all(token is tokens[0] for token in tokens)
+        if capture:
+            gate += [("fork", compute)] * len(streams)
+        gate += [("join", stream) for stream in streams] + ["all-reduce", "ready"]
     assert events == (gate + ["forward"]) * 2 + (gate + ["backward"]) * 2
+
+
+def test_strong_sync_deferred_reduction_waits_for_layer_gate(monkeypatch):
+    """Eviction must not launch a deferred RS ahead of the current compute stream."""
+    reducer, _, params, _, log = _setup(monkeypatch, launch=False)
+    native = reducer.buffer.fsdp3_comm
+    native.buffer.ddp_config.fsdp3_strong_sync = True
+    reducer.reduce_gradients([params[2]])
+    log.clear()
+    native.stream.wait_stream.side_effect = lambda stream: log.append(("fork", stream))
+    compute = torch.cuda.current_stream()
+    native.flush()
+    assert log[0] == ("fork", compute)
+    assert "start" in log
+    assert "join-comm" not in log
+    reducer.reset()

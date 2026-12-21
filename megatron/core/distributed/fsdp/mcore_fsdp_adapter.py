@@ -180,8 +180,8 @@ class FullyShardedDataParallel(_BaseDataParallel):
             else:
                 self.fsdp_unit_modules = []
 
-        if ddp_config.fsdp3_strong_sync and config.cuda_graph_impl != "none":
-            raise ValueError("fsdp3_strong_sync requires eager execution without CUDA graphs")
+        if ddp_config.fsdp3_strong_sync and config.cuda_graph_impl not in ("none", "full_iteration"):
+            raise ValueError("fsdp3_strong_sync supports eager execution or full_iteration graphs")
 
         local_partial_graph = False
         if config.cuda_graph_impl == "local":
