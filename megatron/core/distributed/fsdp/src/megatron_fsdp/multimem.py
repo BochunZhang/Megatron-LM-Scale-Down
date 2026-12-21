@@ -389,6 +389,7 @@ class MultimemGraphBatch(MultimemQueue):
             )
         )
         host, device, size = storage
+        self.plan_addresses = host, device
         layout = options.warp_layout(prefix)
         record = lib.ncclMultimemPlanRecordWarp if layout else lib.ncclMultimemPlanRecord
         self.check(
@@ -397,6 +398,14 @@ class MultimemGraphBatch(MultimemQueue):
             )
         )
         self.finished = stream.record_event()
+
+    def wait_first_data(self, stream: torch.cuda.Stream) -> None:
+        """Gate compute on LDMC results from all CTAs of this captured RS."""
+        wait = self.lib.ncclMultimemWaitFirstData
+        wait.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_void_p]
+        wait.restype = ct.c_int
+        self.streams.add(stream)
+        self.check(wait(*self.plan_addresses, stream.cuda_stream))
 
     def wait(self, ticket: int, stream: torch.cuda.Stream) -> None:
         """Use a graph edge instead of polling a CPU ticket from a previous replay."""

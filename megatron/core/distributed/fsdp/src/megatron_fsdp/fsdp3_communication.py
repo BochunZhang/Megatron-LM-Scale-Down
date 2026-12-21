@@ -494,6 +494,18 @@ class FSDP3Communication:
             tasks = [entry[1] for entry in batch]
             with torch.cuda.nvtx.range("FSDP Multimem " + " | ".join(t.label for t in tasks)):
                 queue = self.native.enqueue(group, self.stream, self.started, tasks)
+            if (
+                os.getenv("FSDP3_RS_FIRST_DATA") == "1"
+                and torch.cuda.is_current_stream_capturing()
+                and pending
+            ):
+                if not self.native.ce_ag or len(batch) != 1 or not isinstance(queue, MultimemGraphBatch):
+                    raise RuntimeError("RS progress requires one captured persistent RS with CE AG")
+                queue.wait_first_data(compute)
+                if timing:
+                    released = torch.cuda.Event(enable_timing=True, external=True)
+                    released.record(compute)
+                    timing.append(released)
             if gate:
                 compute.wait_event(self.started)
                 gate = False

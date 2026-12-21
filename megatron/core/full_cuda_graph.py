@@ -306,9 +306,13 @@ class FullCudaGraphWrapper:
                 torch.cuda.current_stream().synchronize()
                 path = proxy.timing_dir / f"pairs-{proxy.timing_rank}-{curr_iteration}.csv"
                 with path.open("w") as out:
-                    out.write("ag_bytes,rs_bytes,rs_ms,ag_offset_ms,ag_ms\n")
-                    for ag, rs, (a, b, c, d) in proxy.timings:
-                        out.write(f"{ag},{rs},{a.elapsed_time(b)},{a.elapsed_time(c)},{c.elapsed_time(d)}\n")
+                    gated = len(proxy.timings[0][2]) == 5
+                    extra = ",compute_release_ms" if gated else ""
+                    out.write(f"ag_bytes,rs_bytes,rs_ms,ag_offset_ms,ag_ms{extra}\n")
+                    for ag, rs, events in proxy.timings:
+                        a, b, c, d = events[:4]
+                        extra = f",{a.elapsed_time(events[4])}" if gated else ""
+                        out.write(f"{ag},{rs},{a.elapsed_time(b)},{a.elapsed_time(c)},{c.elapsed_time(d)}{extra}\n")
         self.next_iter(training_str)
         return FullCudaGraphWrapper.result[training_str]
 
