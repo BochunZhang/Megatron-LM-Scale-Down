@@ -4464,6 +4464,8 @@ class GradReducePipeline:
         self.rs_stream = rs_stream
         self.check_nans = check_nans
         cfg = self.buffer.ddp_config
+        if getattr(cfg, "fsdp3_no_overlap", False) and not cfg.fsdp3_persistent_kernel_rs_ag:
+            raise ValueError("fsdp3_no_overlap requires persistent FSDP3")
         if getattr(cfg, "fsdp3_persistent_kernel_rs_ag", False) or getattr(
             cfg, "fsdp3_launch_comm_first", False
         ):

@@ -80,11 +80,12 @@ def test_avg_buffer_initialization_without_unneeded_expert_group(monkeypatch, ha
         model.dist_index.get_dp_group.assert_not_called()
 
 
-def _setup(monkeypatch, *, persistent=True, launch=True, split=False, average=False):
+def _setup(monkeypatch, *, persistent=True, launch=True, split=False, average=False, no_overlap=False):
     cfg = config.DistributedDataParallelConfig(
         data_parallel_sharding_strategy="optim_grads_params",
         fsdp3_persistent_kernel_rs_ag=persistent,
         fsdp3_launch_comm_first=launch,
+        fsdp3_no_overlap=no_overlap,
         average_in_collective=average,
     )
     cfg.nccl_ub = True
@@ -104,6 +105,9 @@ def _setup(monkeypatch, *, persistent=True, launch=True, split=False, average=Fa
             stack.pop()
 
     accum = Mock()
+    compute.wait_stream.side_effect = lambda s: timeline.append(
+        "join-comm" if s is stream else "join-add" if s is accum else pytest.fail()
+    )
     factory = Mock(side_effect=[stream, accum])
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, s: None)
     factory.priority_range.return_value = (0, -1)
@@ -760,3 +764,37 @@ def test_ce_proxy_receive_slot_reuse_during_capture(monkeypatch):
     assert view.data_ptr() == buf.data_ptr() and view.numel() == 64
     with pytest.raises(RuntimeError, match="warmed up"):
         proxy.get_tensor([129], buf.dtype, "weights")
+
+
+@pytest.mark.parametrize("kind", ["mixed", "ag", "rs"])
+def test_no_overlap_joins_before_compute(monkeypatch, kind):
+    reducer, gather, params, grads, log = _setup(monkeypatch, launch=False, no_overlap=True)
+    native = reducer.buffer.fsdp3_comm
+    compute = torch.cuda.current_stream()
+    native.stream.wait_stream.side_effect = (
+        lambda s: log.append("fork") if s is compute else pytest.fail()
+    )
+    if kind != "ag":
+        reducer.reduce_gradients([params[2]])
+    log.clear()
+    if kind == "rs":
+        native.flush()
+    else:
+        _prefetch(gather, params)
+    assert log[0] == "fork"
+    assert log.count("stop") == 1
+    if kind == "ag":
+        assert log[-2:] == ["stop", "join-comm"]
+        assert "join-add" not in log
+    else:
+        assert log[-3:] == [("add", 7), "join-comm", "join-add"]
+        assert grads[2].item() == 7
+    reducer.reset()
+    assert log.count("start") == 1
+
+
+def test_no_overlap_rejects_incompatible_modes(monkeypatch):
+    with pytest.raises(ValueError, match="requires persistent FSDP3"):
+        _setup(monkeypatch, persistent=False, launch=False, no_overlap=True)
+    with pytest.raises(ValueError, match="requires a serial persistent"):
+        _setup(monkeypatch, launch=True, no_overlap=True)

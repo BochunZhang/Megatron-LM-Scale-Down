@@ -355,6 +355,16 @@ class FSDP3Communication:
         cfg = buffer.ddp_config
         self.persistent = cfg.fsdp3_persistent_kernel_rs_ag
         self.launch_first = cfg.fsdp3_launch_comm_first
+        self.no_overlap = cfg.fsdp3_no_overlap
+        if self.no_overlap and (
+            not self.persistent
+            or self.launch_first
+            or cfg.fsdp3_ag_rs_overlap
+            or cfg.fsdp3_ag_warps
+            or cfg.fsdp3_rs_warps
+            or cfg.fsdp3_enable_copy_engine_multimem_allgather
+        ):
+            raise ValueError("fsdp3_no_overlap requires a serial persistent multimem plan")
         if (
             cfg.data_parallel_sharding_strategy != "optim_grads_params"
             or cfg.fsdp_cpu_offload
@@ -486,10 +496,21 @@ class FSDP3Communication:
                 self._submit(group, compute, ag=ag)
             pipeline._track_bucket_gather(key, self.stream.record_event())
 
+        if self.no_overlap:
+            # A ticket can precede grid completion, and the add runs independently.
+            # Join both on the caller's stream, including AG-only and RS-only hooks.
+            if requests and compute is not self.stream:
+                compute.wait_stream(self.stream)
+            if pending:
+                compute.wait_stream(self.accumulation_stream)
+
     def flush(self) -> None:
         """Submit RS-only work at the backward tail or before buffer reuse."""
         if self.pending:
             compute = torch.cuda.current_stream()
+            if self.no_overlap and compute is not self.stream:
+                # Eviction can flush a deferred RS after more compute was queued.
+                self.stream.wait_stream(compute)
             with torch.cuda.stream(self.stream):
                 self._dispatch(compute, [])
 
