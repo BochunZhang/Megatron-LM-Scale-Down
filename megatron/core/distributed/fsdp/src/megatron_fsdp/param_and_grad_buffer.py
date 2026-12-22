@@ -4464,6 +4464,12 @@ class GradReducePipeline:
         self.rs_stream = rs_stream
         self.check_nans = check_nans
         cfg = self.buffer.ddp_config
+        if cfg.fsdp_all_gather_only and (
+            cfg.data_parallel_sharding_strategy != "optim_grads_params"
+            or cfg.fsdp_cpu_offload or self.buffer.dist_index.use_hybrid_fsdp
+            or cfg.fsdp3_ag_rs_overlap
+        ):
+            raise ValueError("AG-only requires GPU-resident non-hybrid FSDP3 without AG/RS overlap")
         if getattr(cfg, "fsdp3_no_overlap", False) and not cfg.fsdp3_persistent_kernel_rs_ag:
             raise ValueError("fsdp3_no_overlap requires persistent FSDP3")
         if getattr(cfg, "fsdp3_persistent_kernel_rs_ag", False) or getattr(
@@ -4785,6 +4791,16 @@ class GradReducePipeline:
         if ddp_config.fsdp_double_buffer:
             self._enforce_double_buffer_limit(bucket_group)
 
+        if ddp_config.fsdp_all_gather_only:
+            # Benchmark only. Consume the local slice on the producer stream before
+            # recycling the temporary bucket. This also covers registration warmup.
+            for bucket_id in bucket_group:
+                gbuf = self.get_fsdp_buffer(bucket_id)
+                bucket = gbuf.fetch_bucket(dtype=mp_policy.grad_comm_dtype)
+                gbuf.get_shard_from_local_buffer().add_(gbuf.get_shard_from_bucket(bucket))
+                self._get_free_up_grad_bucket_closure(bucket_id)()
+            return True
+
         native = getattr(self.buffer, "fsdp3_comm", None)
         if native is not None and native.active:
             # Keep a real queue entry even while RS is waiting for the next prefetch.
@@ -4806,7 +4822,10 @@ class GradReducePipeline:
                     gbuf.get_shard_from_local_buffer(),
                     op,
                     self.grad_reduce_nvtx_label([bucket_id]),
-                    defer=async_op and native.can_fuse and group.fsdp_unit_id is not None,
+                    defer=(
+                        async_op and native.can_fuse and group.fsdp_unit_id is not None
+                        and ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
+                    ),
                 )
                 self.bucket_status[bucket_id] = BucketStatus.COMMUNICATING
                 release = self._get_free_up_grad_bucket_closure(bucket_id)

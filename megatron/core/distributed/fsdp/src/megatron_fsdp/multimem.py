@@ -98,8 +98,8 @@ class MultimemOptions:
 
     def __post_init__(self) -> None:
         if self.ag_warps or self.rs_warps:
-            if not self.overlap or min(self.ag_warps, self.rs_warps) <= 0 or self.ag_warps + self.rs_warps != 16:
-                raise ValueError("AG and RS warps require overlap and positive counts summing to 16")
+            if not self.overlap or min(self.ag_warps, self.rs_warps) <= 0 or self.ag_warps + self.rs_warps not in (8, 16):
+                raise ValueError("AG and RS warps require overlap and positive counts summing to 8 or 16")
         if not all(0 <= n <= 0xFFFFFFFF for n in (self.ag_cycles, self.rs_cycles)):
             raise ValueError("Multimem pauses must fit unsigned 32-bit SM cycles")
 
@@ -290,8 +290,8 @@ class MultimemQueue:
         if self.options.overlap:
             nr = sum(desc.kind for desc in descs)
             if 0 < nr < len(descs):
-                if self.ctas > 4:
-                    raise ValueError("AG/RS overlap needs at most four CTAs per direction")
+                if self.ctas > 6:
+                    raise ValueError("AG/RS overlap needs at most six CTAs per direction")
                 if any(desc.kind != (i < nr) for i, desc in enumerate(descs)):
                     raise ValueError("Expected an RS prefix followed by AGs")
 

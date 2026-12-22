@@ -1117,8 +1117,8 @@ def validate_args(args, defaults={}):
         os.environ["NCCL_CE_MC_SELF_IMPORT"] = "1"
 
     if args.fsdp3_ag_warps or args.fsdp3_rs_warps:
-        if min(args.fsdp3_ag_warps, args.fsdp3_rs_warps) <= 0 or args.fsdp3_ag_warps + args.fsdp3_rs_warps != 16:
-            raise ValueError("FSDP3 AG and RS warps must be positive and sum to 16")
+        if min(args.fsdp3_ag_warps, args.fsdp3_rs_warps) <= 0 or args.fsdp3_ag_warps + args.fsdp3_rs_warps not in (8, 16):
+            raise ValueError("FSDP3 AG and RS warps must be positive and sum to 8 or 16")
         args.fsdp3_ag_rs_overlap = True
     if args.fsdp3_ag_rs_overlap or args.fsdp3_enable_qos_tensor_parallel_awareness:
         args.fsdp3_persistent_kernel_rs_ag = True
@@ -1128,8 +1128,8 @@ def validate_args(args, defaults={}):
         raise ValueError("FSDP3 TP QoS requires TP > 1, sequence parallelism and TP overlap.")
 
     if args.fsdp3_persistent_kernel_rs_ag or args.fsdp3_launch_comm_first or args.fsdp3_strong_sync:
-        if not args.use_megatron_fsdp or args.data_parallel_sharding_strategy != "optim_grads_params":
-            raise ValueError("FSDP3 communication flags require Megatron FSDP with optim_grads_params.")
+        if not args.use_megatron_fsdp or args.data_parallel_sharding_strategy not in ("optim_grads", "optim_grads_params"):
+            raise ValueError("FSDP3 communication flags require Megatron FSDP with optim_grads or optim_grads_params.")
         if args.fsdp3_persistent_kernel_rs_ag and args.fsdp3_all_gather_after_previous_layer_gradient_accumulation:
             raise ValueError("Persistent RS/AG cannot gather after gradient accumulation.")
 
@@ -3644,6 +3644,10 @@ def _add_experimental_args(parser):
         "--fsdp3-enable-qos-tensor-parallel-awareness",
         action="store_true",
         help="Pause persistent AG and RS during TE Userbuffers communication (requires patched TE and NCCL).",
+    )
+    group.add_argument(
+        "--fsdp-all-gather-only", action="store_true",
+        help="Benchmark only: skip gradient reduction and keep local shards.",
     )
     group.add_argument(
         "--fsdp3-strong-sync",

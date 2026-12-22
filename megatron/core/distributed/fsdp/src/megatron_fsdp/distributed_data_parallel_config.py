@@ -108,6 +108,12 @@ class DistributedDataParallelConfig:
     fsdp3_rs_warps: int = 0
     """RS warps per CTA. Positive AG and RS counts must sum to 16."""
 
+    fsdp_all_gather_only: bool = False
+    """Benchmark only. Accumulate local gradient shards without cross-rank reduction."""
+
+    fsdp3_placeholder_sms: int = 0
+    """Reserve one SM per idle CTA during no-overlap layer compute."""
+
     fsdp3_no_overlap: bool = False
     """Wait for persistent FSDP3 communication and gradient adds before resuming compute."""
 

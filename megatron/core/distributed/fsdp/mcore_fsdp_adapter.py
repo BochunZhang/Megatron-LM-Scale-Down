@@ -174,6 +174,7 @@ class FullyShardedDataParallel(_BaseDataParallel):
             # CPU offloading only applies to FSDP units, so they are also needed for optim(_grads).
             if (
                 self.ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
+                or self.ddp_config.fsdp3_strong_sync
                 or cpu_offload
             ):
                 self.fsdp_unit_modules = [TransformerLayer, MoETransformerLayer, MambaLayer]

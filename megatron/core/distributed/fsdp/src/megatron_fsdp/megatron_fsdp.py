@@ -662,16 +662,19 @@ class MegatronFSDP(torch.nn.Module):
         shard model parameters.
         """
         fsdp_unit_modules = self.fsdp_unit_modules
+        placeholder = self.ddp_config.fsdp3_placeholder_sms
+        if placeholder and not (self.ddp_config.fsdp3_no_overlap and self.ddp_config.fsdp3_strong_sync):
+            raise ValueError("Placeholder SMs require no-overlap and layer synchronization")
         sync_group = None
         if self.ddp_config.fsdp3_strong_sync:
             if (
-                self.data_parallel_sharding_strategy != "optim_grads_params"
+                self.data_parallel_sharding_strategy not in ("optim_grads_params", "optim_grads")
                 or self.ddp_config.fsdp_cpu_offload
                 or self.dist_index.use_hybrid_fsdp
                 or self.enable_fine_grained_param_gather_backward_hook
                 or not any(isinstance(m, tuple(fsdp_unit_modules)) for m in root_module.modules())
             ):
-                raise ValueError("fsdp3_strong_sync requires GPU-resident non-hybrid FSDP3 with layer-level hooks")
+                raise ValueError("fsdp3_strong_sync requires GPU-resident non-hybrid FSDP2/3 with layer-level hooks")
             sync_group = self.dist_index.get_dp_group()
             if sync_group is None or sync_group.size() != torch.distributed.get_world_size():
                 raise ValueError("fsdp3_strong_sync requires one data parallel group spanning all GPUs")
@@ -842,6 +845,8 @@ class MegatronFSDP(torch.nn.Module):
             """
             assert isinstance(module, tuple(fsdp_unit_modules))
             assert self._release_unit_params_after_use
+            if placeholder:
+                native.stop_placeholder()
 
             # Release parameters for this module after backward.
             release_module_parameters(module, bwd=True)
@@ -951,6 +956,8 @@ class MegatronFSDP(torch.nn.Module):
                 prefetch=fsdp_forward_prefetch,
                 prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
             )
+            if placeholder and isinstance(module, tuple(fsdp_unit_modules)):
+                native.start_placeholder()
             return None
 
         @torch.compiler.disable
@@ -1063,6 +1070,9 @@ class MegatronFSDP(torch.nn.Module):
             before the backward pass.
             """
             _sync_layer(module)
+            if self.data_parallel_sharding_strategy == "optim_grads" and not self.cpu_offload_weight:
+                # ZeRO-2 retains the parameters synchronized after the optimizer step.
+                return
             # Set the module's training state to PRE_BACKWARD.
             for sub_module in module.modules():
                 sub_module._training_state = TrainingState.PRE_BACKWARD
@@ -1073,6 +1083,8 @@ class MegatronFSDP(torch.nn.Module):
             self.all_gather_and_wait_parameters_ready(
                 param_list, prefetch_order=PrefetchOrder.BACKWARD_PASS_ORDER, bwd=True
             )
+            if placeholder:
+                native.start_placeholder()
 
         self._root_pre_backward_hook_issued = False
 
@@ -1136,7 +1148,10 @@ class MegatronFSDP(torch.nn.Module):
             ), "_post_forward hook should only be registered on FSDP unit modules."
 
             # Release the module parameters after the forward pass to save memory.
-            release_module_parameters(module, bwd=False, lazy=lazy_release)
+            if placeholder:
+                native.stop_placeholder()
+            if self._release_unit_params_after_use:
+                release_module_parameters(module, bwd=False, lazy=lazy_release)
 
             return output
 

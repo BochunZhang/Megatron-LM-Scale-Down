@@ -731,7 +731,7 @@ def test_full_iteration_uploads_once_before_first_replay(monkeypatch):
     assert wrapper.active_plan_storage is None
 
 
-def test_six_ctas_only_for_serial_multimem(monkeypatch):
+def test_six_ctas_for_serial_and_split_multimem(monkeypatch):
     lib = Mock()
 
     def version(ptr):
@@ -742,7 +742,9 @@ def test_six_ctas_only_for_serial_multimem(monkeypatch):
     monkeypatch.setattr(comm, "_loaded_nccl", lambda: lib)
     monkeypatch.setenv("NCCL_SYM_CTAS", "6")
     assert comm._NativeCollectives(persistent=True, launch_first=False).ctas == 6
-    with pytest.raises(ValueError, match="four CTAs per direction"):
+    assert comm._NativeCollectives(persistent=True, launch_first=False, overlap=True).ctas == 6
+    monkeypatch.setenv("NCCL_SYM_CTAS", "8")
+    with pytest.raises(ValueError, match="six CTAs per direction"):
         comm._NativeCollectives(persistent=True, launch_first=False, overlap=True)
 
 
@@ -803,13 +805,30 @@ def test_no_overlap_joins_before_compute(monkeypatch, kind):
 def test_no_overlap_rejects_incompatible_modes(monkeypatch):
     with pytest.raises(ValueError, match="requires persistent FSDP3"):
         _setup(monkeypatch, persistent=False, launch=False, no_overlap=True)
-    with pytest.raises(ValueError, match="requires a serial persistent"):
-        _setup(monkeypatch, launch=True, no_overlap=True)
+    _setup(monkeypatch, launch=True, no_overlap=True)
+
+
+def test_local_gradient_shard_without_rs(monkeypatch):
+    reducer, gather, params, grads, log = _setup(monkeypatch)
+    reducer.buffer.ddp_config.fsdp_all_gather_only = True
+    reducer.reduce_gradients([params[2]])
+    assert grads[2].item() == 5
+    assert not reducer.buffer.fsdp3_comm.pending and "start" not in log
+    _prefetch(gather, params)
+    assert "start" in log
+
+
+@pytest.mark.parametrize("ag", [2, 3, 4])
+def test_eight_warp_layout(ag):
+    opts = multimem.MultimemOptions(overlap=True, ag_warps=ag, rs_warps=8 - ag)
+    assert opts.warp_layout(1) == (ag, 8 - ag)
+    assert not opts.warp_layout(0)
 
 
 @pytest.mark.parametrize("enabled,no_overlap", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("capture", [False, True])
-def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture):
+@pytest.mark.parametrize("strategy", ["optim_grads", "optim_grads_params"])
+def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture, strategy):
     """Exercise real layer hooks with simulated CUDA events and NCCL completion."""
     root = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)).requires_grad_(False)
     cfg = config.DistributedDataParallelConfig(
@@ -823,7 +842,7 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture):
         device="cpu",
         fsdp_unit_modules=[torch.nn.Linear],
         ddp_config=cfg,
-        data_parallel_sharding_strategy="optim_grads_params",
+        data_parallel_sharding_strategy=strategy, cpu_offload_weight=False,
         enable_fine_grained_param_gather_hook=False,
         enable_fine_grained_param_gather_backward_hook=False,
         _release_unit_params_after_use=False,
@@ -882,7 +901,8 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture):
         if capture:
             gate += [("fork", compute)] * len(streams)
         gate += [("join", stream) for stream in streams] + ["all-reduce", "ready"]
-    assert events == (gate + ["forward"]) * 2 + (gate + ["backward"]) * 2
+    backward = [] if strategy == "optim_grads" else ["backward"]
+    assert events == (gate + ["forward"]) * 2 + (gate + backward) * 2
 
 
 def test_strong_sync_deferred_reduction_waits_for_layer_gate(monkeypatch):
