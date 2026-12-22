@@ -4464,12 +4464,6 @@ class GradReducePipeline:
         self.rs_stream = rs_stream
         self.check_nans = check_nans
         cfg = self.buffer.ddp_config
-        if getattr(cfg, "fsdp3_add_after_compute", False) and (
-            not cfg.fsdp3_persistent_kernel_rs_ag
-            or not cfg.fsdp3_strong_sync
-            or cfg.fsdp3_no_overlap
-        ):
-            raise ValueError("fsdp3_add_after_compute requires persistent overlap and strong sync")
         if getattr(cfg, "fsdp3_no_overlap", False) and not cfg.fsdp3_persistent_kernel_rs_ag:
             raise ValueError("fsdp3_no_overlap requires persistent FSDP3")
         if getattr(cfg, "fsdp3_persistent_kernel_rs_ag", False) or getattr(
@@ -4521,9 +4515,6 @@ class GradReducePipeline:
     def reset(self):
         """Handle the processing tasks and reset the pipeline."""
         self.wait_for_previous_grad_reduce(0)
-        # The final backward layer has no following pre-backward hook.
-        if getattr(self.buffer.ddp_config, "fsdp3_add_after_compute", False):
-            self.buffer.fsdp3_comm.finish_layer_adds(torch.cuda.current_stream())
         self.buffer.grad_accumulation_events.clear()
         for bucket_id, grad_ready_params in enumerate(self.bucket_grad_ready_params):
             param_list = self.buffer.parameter_groups[bucket_id].params
@@ -4823,8 +4814,6 @@ class GradReducePipeline:
                     self.grad_reduce_queue.append(_GradReduceBucket(bucket_id, work, release))
                 else:
                     work.wait()
-                    if ddp_config.fsdp3_add_after_compute:
-                        native.finish_layer_adds(torch.cuda.current_stream())
                     release()
             return True
 

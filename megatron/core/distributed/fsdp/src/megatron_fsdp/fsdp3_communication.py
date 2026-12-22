@@ -330,7 +330,7 @@ class _NativeCollectives:
 
 @dataclass(eq=False)
 class _Reduction:
-    """Keep the input bucket live until its last reader has completed."""
+    """Keep the full gradient bucket live until its final add has completed."""
 
     owner: FSDP3Communication
     group: dist.ProcessGroup
@@ -410,7 +410,6 @@ class FSDP3Communication:
             self.started = torch.cuda.Event(enable_timing=False)
             self.started.record(self.stream)
         self.pending: list[_Reduction] = []
-        self.deferred_adds: list[tuple[_Reduction, torch.Tensor]] = []
 
     @property
     def can_fuse(self) -> bool:
@@ -447,19 +446,6 @@ class FSDP3Communication:
             work.target.record_stream(stream)
         work.target.add_(output)
         work.done = stream.record_event()
-
-    def finish_layer_adds(self, compute: torch.cuda.Stream) -> None:
-        """Join this layer's compute and RS before adding the saved shards."""
-        if not self.deferred_adds:
-            return
-        stream = self.accumulation_stream
-        stream.wait_stream(compute)
-        with torch.cuda.stream(stream):
-            for work, output in self.deferred_adds:
-                stream.wait_event(work.done)
-                self._accumulate(work, output, stream)
-        self.deferred_adds.clear()
-        compute.wait_stream(stream)
 
     def _dispatch(self, compute, gathers, pipeline=None) -> None:
         """Submit a hook's reductions, then its gathers, in stable rank order."""
@@ -499,12 +485,6 @@ class FSDP3Communication:
                 gate = False
             for ticket, (_, task, work, key) in enumerate(batch, 1):
                 if work is not None:
-                    if self.buffer.ddp_config.fsdp3_add_after_compute:
-                        # The RS output is disjoint. Recycling its input bucket only
-                        # requires grid completion, even if the add is still pending.
-                        work.done = queue.finished
-                        self.deferred_adds.append((work, task.recv))
-                        continue
                     with torch.cuda.stream(self.accumulation_stream):
                         queue.wait(ticket, self.accumulation_stream)
                         self._accumulate(work, task.recv, self.accumulation_stream)
