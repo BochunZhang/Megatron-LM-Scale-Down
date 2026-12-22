@@ -108,6 +108,9 @@ class DistributedDataParallelConfig:
     fsdp3_rs_warps: int = 0
     """RS warps per CTA. Positive AG and RS counts must sum to 16."""
 
+    fsdp3_add_after_compute: bool = False
+    """Defer persistent RS shard adds until layer compute finishes under strong sync."""
+
     fsdp3_no_overlap: bool = False
     """Wait for persistent FSDP3 communication and gradient adds before resuming compute."""
 

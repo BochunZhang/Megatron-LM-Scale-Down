@@ -82,12 +82,24 @@ def test_avg_buffer_initialization_without_unneeded_expert_group(monkeypatch, ha
         model.dist_index.get_dp_group.assert_not_called()
 
 
-def _setup(monkeypatch, *, persistent=True, launch=True, split=False, average=False, no_overlap=False):
+def _setup(
+    monkeypatch,
+    *,
+    persistent=True,
+    launch=True,
+    split=False,
+    average=False,
+    no_overlap=False,
+    late_add=False,
+    strong_sync=False,
+):
     cfg = config.DistributedDataParallelConfig(
         data_parallel_sharding_strategy="optim_grads_params",
         fsdp3_persistent_kernel_rs_ag=persistent,
         fsdp3_launch_comm_first=launch,
         fsdp3_no_overlap=no_overlap,
+        fsdp3_add_after_compute=late_add,
+        fsdp3_strong_sync=strong_sync,
         average_in_collective=average,
     )
     cfg.nccl_ub = True
@@ -800,6 +812,50 @@ def test_no_overlap_joins_before_compute(monkeypatch, kind):
     assert log.count("start") == 1
 
 
+@pytest.mark.parametrize("evict", [True, False])
+def test_layer_add_waits_for_compute_and_rs(monkeypatch, evict):
+    reducer, gather, params, grads, log = _setup(monkeypatch, late_add=True, strong_sync=True)
+    native = reducer.buffer.fsdp3_comm
+    compute = torch.cuda.current_stream()
+    native.accumulation_stream.wait_stream.side_effect = lambda s: log.append(("compute", s))
+    native.accumulation_stream.wait_event.side_effect = lambda e: log.append(("rs", e))
+    reducer.reduce_gradients([params[2], params[3]])
+    native.gather(gather, [0], set(), bwd=True)
+    finished = [work.done for work, _ in native.deferred_adds]
+    assert len(finished) == 2 and all(finished)
+    if evict:
+        reducer.wait_for_previous_grad_reduce(0)
+    assert grads.tolist() == [[3]] * 4
+    log.clear()
+    native.finish_layer_adds(compute)
+    assert log == [
+        ("compute", compute),
+        ("rs", finished[0]),
+        ("add", 7),
+        ("rs", finished[1]),
+        ("add", 7),
+        "join-add",
+    ]
+    reducer.reset()
+    assert grads.tolist() == [[3], [3], [7], [7]]
+    assert not native.deferred_adds
+
+
+def test_layer_add_drains_unpaired_tail(monkeypatch):
+    reducer, _, params, grads, log = _setup(monkeypatch, late_add=True, strong_sync=True)
+    reducer.reduce_gradients([params[2]])
+    reducer.reset()
+    assert grads[2].item() == 7
+    assert log[-1] == "join-add"
+
+
+def test_layer_add_requires_strong_sync_and_overlap(monkeypatch):
+    with pytest.raises(ValueError, match="requires persistent overlap"):
+        _setup(monkeypatch, late_add=True)
+    with pytest.raises(ValueError, match="requires persistent overlap"):
+        _setup(monkeypatch, late_add=True, strong_sync=True, launch=False, no_overlap=True)
+
+
 def test_no_overlap_rejects_incompatible_modes(monkeypatch):
     with pytest.raises(ValueError, match="requires persistent FSDP3"):
         _setup(monkeypatch, persistent=False, launch=False, no_overlap=True)
@@ -807,13 +863,18 @@ def test_no_overlap_rejects_incompatible_modes(monkeypatch):
         _setup(monkeypatch, launch=True, no_overlap=True)
 
 
-@pytest.mark.parametrize("enabled,no_overlap", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "enabled,no_overlap,late_add",
+    [(False, False, False), (True, False, False), (True, True, False), (True, False, True)],
+)
 @pytest.mark.parametrize("capture", [False, True])
-def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture):
+def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, late_add, capture):
     """Exercise real layer hooks with simulated CUDA events and NCCL completion."""
     root = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)).requires_grad_(False)
     cfg = config.DistributedDataParallelConfig(
         fsdp3_strong_sync=enabled,
+        fsdp3_add_after_compute=late_add,
+        fsdp3_persistent_kernel_rs_ag=True,
         fsdp3_no_overlap=no_overlap,
         keep_fp8_transpose_cache=True,
         megatron_fsdp_cuda_graph_mode=capture,
@@ -843,6 +904,7 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture):
     model.dist_index.use_hybrid_fsdp = False
     compute = Mock()
     native = model.param_and_grad_buffer.fsdp3_comm
+    native.finish_layer_adds.side_effect = lambda s: events.append(("drain", s))
     streams = [
         model.side_stream_for_param_gather,
         model.side_stream_for_buffer_copy_and_grad_accum,
@@ -878,6 +940,8 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture):
     root(torch.ones(1, 2, requires_grad=True)).sum().backward()
     gate = []
     if enabled:
+        if late_add:
+            gate.append(("drain", compute))
         assert len(tokens) == 4 and all(token is tokens[0] for token in tokens)
         if capture:
             gate += [("fork", compute)] * len(streams)

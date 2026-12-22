@@ -692,6 +692,8 @@ class MegatronFSDP(torch.nn.Module):
             if sync_group is None or not isinstance(module, tuple(fsdp_unit_modules)):
                 return
             compute = torch.cuda.current_stream()
+            if self.ddp_config.fsdp3_add_after_compute:
+                native.finish_layer_adds(compute)
             # Fork before joining so even an idle warmup stream belongs to this
             # capture. wait_stream records a CUDA event and enqueues a device wait.
             if torch.cuda.is_current_stream_capturing():
