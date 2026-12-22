@@ -462,6 +462,18 @@ class FSDP3Communication:
         for group, key, ag, label in (() if self.native.ce_ag else gathers):
             requests.append((group, MultimemTask(*ag, None, label), None, key))
 
+        # Only a paired CE prefetch has a compute release to measure. A flush
+        # may drain multiple RS tickets and must keep its normal completion edges.
+        wait_first_data = (
+            bool(ce_gathers and pending)
+            and os.getenv("FSDP3_RS_FIRST_DATA") == "1"
+            and torch.cuda.is_current_stream_capturing()
+        )
+        if wait_first_data and (len(pending) != 1 or len(ce_gathers) != 1):
+            raise RuntimeError(
+                f"RS first-data requires one CE pair: {len(pending)} RS and {len(ce_gathers)} AG"
+            )
+
         # External event nodes timestamp the complete local operations, including
         # waits for peer readiness. Never insert events inside the CE copy loop.
         timing = None
@@ -494,13 +506,9 @@ class FSDP3Communication:
             tasks = [entry[1] for entry in batch]
             with torch.cuda.nvtx.range("FSDP Multimem " + " | ".join(t.label for t in tasks)):
                 queue = self.native.enqueue(group, self.stream, self.started, tasks)
-            if (
-                os.getenv("FSDP3_RS_FIRST_DATA") == "1"
-                and torch.cuda.is_current_stream_capturing()
-                and pending
-            ):
-                if not self.native.ce_ag or len(batch) != 1 or not isinstance(queue, MultimemGraphBatch):
-                    raise RuntimeError("RS progress requires one captured persistent RS with CE AG")
+            if wait_first_data:
+                if not isinstance(queue, MultimemGraphBatch):
+                    raise RuntimeError("RS first-data requires a captured persistent plan")
                 queue.wait_first_data(compute)
                 if timing:
                     released = torch.cuda.Event(enable_timing=True, external=True)

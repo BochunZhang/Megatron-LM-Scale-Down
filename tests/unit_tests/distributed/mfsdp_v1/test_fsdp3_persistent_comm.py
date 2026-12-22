@@ -294,6 +294,40 @@ def test_launch_only_or_manual_registration_warmup(monkeypatch, persistent, regi
     reducer.reset()
 
 
+@pytest.mark.parametrize("reductions,gathers", [(1, 0), (2, 0), (1, 1), (2, 1), (1, 2)])
+def test_ce_first_data_only_for_single_pairs(monkeypatch, reductions, gathers):
+    reducer, gather, params, grads, log = _setup(monkeypatch, launch=False)
+    scheduler = reducer.buffer.fsdp3_comm
+    scheduler.native.ce_ag = True
+    monkeypatch.setenv("FSDP3_RS_FIRST_DATA", "1")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    enqueue = scheduler.native.enqueue
+    wait = Mock()
+
+    def capture(*args):
+        queue = enqueue(*args)
+        queue.mock_add_spec(comm.MultimemGraphBatch)
+        queue.wait_first_data = wait
+        return queue
+
+    scheduler.native.enqueue = capture
+    reducer.reduce_gradients(params[2 : 2 + reductions])
+    if gathers and (reductions > 1 or gathers > 1):
+        with pytest.raises(RuntimeError, match="requires one CE pair"):
+            scheduler.gather(gather, list(range(gathers)), set(), bwd=True)
+        assert "start" not in log
+        return
+    if gathers:
+        scheduler.gather(gather, [0], set(), bwd=True)
+        wait.assert_called_once_with(torch.cuda.current_stream())
+    else:
+        scheduler.flush()
+        wait.assert_not_called()
+    assert log.count("rs") == reductions
+    assert log.count("ag") == gathers
+    assert grads[2 : 2 + reductions].flatten().tolist() == [7] * reductions
+
+
 def test_mixed_session_waits_only_for_rs_tickets(monkeypatch):
     reducer, gather, params, grads, log = _setup(monkeypatch)
     reducer.reduce_gradients([params[2], params[3]])
