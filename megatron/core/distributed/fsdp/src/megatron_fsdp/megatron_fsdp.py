@@ -662,8 +662,8 @@ class MegatronFSDP(torch.nn.Module):
         shard model parameters.
         """
         fsdp_unit_modules = self.fsdp_unit_modules
-        placeholder = self.ddp_config.fsdp3_placeholder_sms
-        if placeholder and not (self.ddp_config.fsdp3_no_overlap and self.ddp_config.fsdp3_strong_sync):
+        sms = self.ddp_config.fsdp3_placeholder_sms
+        if sms and not (self.ddp_config.fsdp3_no_overlap and self.ddp_config.fsdp3_strong_sync):
             raise ValueError("Placeholder SMs require no-overlap and layer synchronization")
         sync_group = None
         if self.ddp_config.fsdp3_strong_sync:
@@ -690,6 +690,12 @@ class MegatronFSDP(torch.nn.Module):
                 sync_streams.append(native.stream)
                 if native.accumulation_stream is not None:
                     sync_streams.append(native.accumulation_stream)
+
+        placeholder = None
+        if sms:
+            from .sm_placeholder import SMPlaceholder
+
+            placeholder = SMPlaceholder(sms, self.device)
 
         def _sync_layer(module: nn.Module) -> None:
             if sync_group is None or not isinstance(module, tuple(fsdp_unit_modules)):
@@ -846,7 +852,7 @@ class MegatronFSDP(torch.nn.Module):
             assert isinstance(module, tuple(fsdp_unit_modules))
             assert self._release_unit_params_after_use
             if placeholder:
-                native.stop_placeholder()
+                placeholder.stop()
 
             # Release parameters for this module after backward.
             release_module_parameters(module, bwd=True)
@@ -957,7 +963,7 @@ class MegatronFSDP(torch.nn.Module):
                 prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
             )
             if placeholder and isinstance(module, tuple(fsdp_unit_modules)):
-                native.start_placeholder()
+                placeholder.start()
             return None
 
         @torch.compiler.disable
@@ -1084,7 +1090,7 @@ class MegatronFSDP(torch.nn.Module):
                 param_list, prefetch_order=PrefetchOrder.BACKWARD_PASS_ORDER, bwd=True
             )
             if placeholder:
-                native.start_placeholder()
+                placeholder.start()
 
         self._root_pre_backward_hook_issued = False
 
@@ -1149,7 +1155,7 @@ class MegatronFSDP(torch.nn.Module):
 
             # Release the module parameters after the forward pass to save memory.
             if placeholder:
-                native.stop_placeholder()
+                placeholder.stop()
             if self._release_unit_params_after_use:
                 release_module_parameters(module, bwd=False, lazy=lazy_release)
 

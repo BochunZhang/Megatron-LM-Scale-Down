@@ -3,3 +3,4 @@ include megatron/core/README.md
 include megatron/core/package_info.py
 global-exclude LICENSE
 recursive-include requirements *
+include megatron/core/distributed/fsdp/src/megatron_fsdp/sm_placeholder.cu

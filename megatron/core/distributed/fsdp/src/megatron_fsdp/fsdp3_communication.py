@@ -410,31 +410,6 @@ class FSDP3Communication:
             self.started = torch.cuda.Event(enable_timing=False)
             self.started.record(self.stream)
         self.pending: list[_Reduction] = []
-        self.sms = cfg.fsdp3_placeholder_sms
-        if self.sms:
-            if not 0 < self.sms < torch.cuda.get_device_properties(self.stream.device).multi_processor_count:
-                raise ValueError("Reserve fewer SMs than the device has")
-            self.idle_stream = torch.cuda.Stream()
-            self.flags = torch.empty(3, dtype=torch.int32, device=self.stream.device)
-            self.reserve = self.native.lib.ncclMultimemPlaceholder
-            self.reserve.argtypes = [ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_void_p]
-
-    def start_placeholder(self) -> None:
-        """Wait until every idle CTA is resident, including during graph replay."""
-        compute = torch.cuda.current_stream()
-        self.idle_stream.wait_stream(compute)
-        if self.reserve(
-            self.flags.data_ptr(), self.sms, self.idle_stream.cuda_stream,
-            self.started.cuda_event, compute.cuda_stream,
-        ):
-            raise RuntimeError("Could not launch FSDP placeholder")
-        if torch.cuda.is_current_stream_capturing():
-            compute.wait_event(self.started)
-
-    def stop_placeholder(self) -> None:
-        """Release idle CTAs before the next communication phase."""
-        self.flags[2:].fill_(1)
-        torch.cuda.current_stream().wait_stream(self.idle_stream)
 
     @property
     def can_fuse(self) -> bool:

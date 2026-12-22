@@ -19,6 +19,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp import fsdp3_communication
 from megatron.core.distributed.fsdp.src.megatron_fsdp import megatron_fsdp as fsdp
 from megatron.core.distributed.fsdp.src.megatron_fsdp import multimem
 from megatron.core.distributed.fsdp.src.megatron_fsdp import param_and_grad_buffer as pipelines
+from megatron.core.distributed.fsdp.src.megatron_fsdp import sm_placeholder
 from megatron.training.arguments import _add_experimental_args
 
 
@@ -831,7 +832,11 @@ def test_eight_warp_layout(ag):
 def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture, strategy):
     """Exercise real layer hooks with simulated CUDA events and NCCL completion."""
     root = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)).requires_grad_(False)
+    reserve = no_overlap and strategy == "optim_grads_params"
+    factory = Mock()
+    monkeypatch.setattr(sm_placeholder, "SMPlaceholder", factory)
     cfg = config.DistributedDataParallelConfig(
+        fsdp3_placeholder_sms=int(reserve),
         fsdp3_strong_sync=enabled,
         fsdp3_no_overlap=no_overlap,
         keep_fp8_transpose_cache=True,
@@ -845,7 +850,7 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture, stra
         data_parallel_sharding_strategy=strategy, cpu_offload_weight=False,
         enable_fine_grained_param_gather_hook=False,
         enable_fine_grained_param_gather_backward_hook=False,
-        _release_unit_params_after_use=False,
+        _release_unit_params_after_use=reserve,
         forward_hooks={},
         forward_pre_hooks={},
         backward_pre_hooks={},
@@ -854,6 +859,7 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture, stra
     )
     model.named_modules.return_value = []
     model.param_and_grad_buffer.parameter_groups = []
+    model.all_gather_pipeline.num_buckets = 0
     model.param_and_grad_buffer.param_to_param_group = dict(zip(root.parameters(), range(4)))
     group = model.dist_index.get_dp_group.return_value
     group.size.return_value = 4
@@ -903,6 +909,11 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture, stra
         gate += [("join", stream) for stream in streams] + ["all-reduce", "ready"]
     backward = [] if strategy == "optim_grads" else ["backward"]
     assert events == (gate + ["forward"]) * 2 + (gate + backward) * 2
+    if reserve:
+        factory.assert_called_once_with(1, "cpu")
+        assert [c[0] for c in factory.return_value.method_calls] == ["start", "stop"] * 4
+    else:
+        factory.assert_not_called()
 
 
 def test_strong_sync_deferred_reduction_waits_for_layer_gate(monkeypatch):
@@ -919,3 +930,58 @@ def test_strong_sync_deferred_reduction_waits_for_layer_gate(monkeypatch):
     assert "start" in log
     assert "join-comm" not in log
     reducer.reset()
+
+
+def test_placeholder_stream_order(monkeypatch):
+    """The idle kernel starts after reset and joins only after release."""
+    events = []
+    extension, idle, compute = Mock(), Mock(cuda_stream=7), Mock(cuda_stream=8)
+    flags = torch.empty(2, dtype=torch.int32)
+    monkeypatch.setattr(sm_placeholder, "load_placeholder_extension", lambda: extension)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=8))
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: idle)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: compute)
+    monkeypatch.setattr(torch, "empty", lambda *args, **kwargs: flags)
+    idle.wait_stream.side_effect = lambda stream: events.append(("fork", stream, flags.tolist()))
+    compute.wait_stream.side_effect = lambda stream: events.append(("join", stream, flags.tolist()))
+    extension.start.side_effect = lambda *args: events.append(("start", args))
+    with pytest.raises(ValueError):
+        sm_placeholder.SMPlaceholder(8, torch.device("cpu"))
+    reservation = sm_placeholder.SMPlaceholder(2, torch.device("cpu"))
+    extension.configure.assert_called_once()
+    for _ in range(2):
+        reservation.start()
+        reservation.stop()
+    assert events == [
+        ("fork", compute, [0, 0]),
+        ("start", (flags.data_ptr(), 2, 7, 8)),
+        ("join", idle, [0, 1]),
+    ] * 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_placeholder_cuda_replay():
+    """Observe all CTAs before compute in eager execution and repeated graph replay."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device)[0] < 9:
+        pytest.skip("Hopper or newer required")
+    reservation = sm_placeholder.SMPlaceholder(2, device)
+    observed = torch.empty_like(reservation.flags)
+
+    def layer():
+        reservation.start()
+        observed.copy_(reservation.flags)
+        reservation.stop()
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        layer()
+        assert observed.tolist() == [2, 0]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            layer()
+        for _ in range(3):
+            observed.fill_(-1)
+            graph.replay()
+            assert observed.tolist() == [2, 0]
+            assert reservation.flags.tolist() == [2, 1]
