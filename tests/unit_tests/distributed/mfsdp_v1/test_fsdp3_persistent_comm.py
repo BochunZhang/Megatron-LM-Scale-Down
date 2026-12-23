@@ -191,7 +191,7 @@ def _setup(monkeypatch, *, persistent=True, launch=True, split=False, average=Fa
             output.copy_(source.sum().reshape(1))
         timeline.append("rs" if rs else "ag")
 
-    def enqueue(group, current, started, tasks):
+    def enqueue(group, current, started, tasks, *, bwd=False):
         assert current is stream and stack[-1] is stream and started is event
         timeline.append("start")
         for task in tasks:
@@ -623,7 +623,8 @@ def test_invalid_warp_layout(ag, rs):
 
 @pytest.mark.parametrize("layout", [(), (8, 8)])
 @pytest.mark.parametrize("first", [False, True])
-def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch, layout, first):
+@pytest.mark.parametrize("bwd", [False, True])
+def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch, layout, first, bwd):
     from megatron.core.full_cuda_graph import FullCudaGraphWrapper, _GraphPlanStorage
 
     lib = Mock()
@@ -633,6 +634,7 @@ def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch, layou
     native.lib = lib
     native.ctas = 2
     native.options = multimem.MultimemOptions(True, True, 16, 32, *layout)
+    native.backward_options = multimem.MultimemOptions(True, True, 5120, 32, *layout)
     record = lib.ncclMultimemPlanRecordWarp if layout else lib.ncclMultimemPlanRecord
     native.graph_launch_first = first
     if first:
@@ -662,14 +664,14 @@ def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch, layou
             task.send.data_ptr(), task.recv.data_ptr(), 64, 9, 0, kind
         )
         tasks.append(task)
-    batch = native.enqueue(object(), stream, SimpleNamespace(cuda_event=91), tasks)
+    batch = native.enqueue(object(), stream, SimpleNamespace(cuda_event=91), tasks, bwd=bwd)
     args = record.call_args.args
     assert args[:4] == (123, None, 2, 1)
     suffix = (*(layout or (0, 0)), 91) if first else layout
     assert args[5:] == (2, host.data_ptr(), device.data_ptr(), 256, 77, *suffix)
     assert [(t.task.recv, t.pause_cycles, t.qos) for t in args[4]] == [
         (8192, 32, 1),
-        (16384, 16, 1),
+        (16384, 5120 if bwd else 16, 1),
     ]
     lib.ncclMultimemStartEx.assert_not_called()
     batch.wait(1, accumulation)

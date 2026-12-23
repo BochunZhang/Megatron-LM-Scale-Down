@@ -7,7 +7,7 @@ from __future__ import annotations
 import atexit
 import ctypes as ct
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby
 from pathlib import Path
 
@@ -174,6 +174,7 @@ class _NativeCollectives:
     """Borrow PyTorch communicators and their existing symmetric memory registrations."""
 
     options = MultimemOptions()
+    backward_options: MultimemOptions | None = None
     plan_entry_size = 0
     graph_launch_first = False
     ce_ag = False
@@ -232,6 +233,11 @@ class _NativeCollectives:
             if overlap and self.ctas == 8:
                 raise ValueError("AG/RS overlap supports up to six CTAs per direction")
             bind_multimem(lib, self.options)
+            backward_pause = os.environ.get("MCORE_FSDP_BWD_AG_PAUSE_CYCLES")
+            if backward_pause is not None:
+                self.backward_options = replace(self.options, ag_cycles=int(backward_pause))
+                if self.backward_options.extended and not self.options.extended:
+                    bind_multimem(lib, self.backward_options)
             if qos:
                 enable_tp_qos(lib)
         self._comms = {}
@@ -249,10 +255,11 @@ class _NativeCollectives:
             self._comms[key] = comm
         return self._comms[key]
 
-    def enqueue(self, group, stream, event, tasks: list[MultimemTask]) -> MultimemQueue:
+    def enqueue(self, group, stream, event, tasks: list[MultimemTask], *, bwd: bool = False) -> MultimemQueue:
         """Use an HBM plan during full capture and a dynamic queue for eager calls."""
         # Size the grid for this communicator. Eight GPUs with TP=2 have two
         # independent four-rank FSDP groups. Preserve explicit tuning overrides.
+        options = self.backward_options if bwd and self.backward_options is not None else self.options
         ctas = self.ctas
         if ctas is None:
             ctas = 2
@@ -272,14 +279,14 @@ class _NativeCollectives:
                 addresses = storage.reserve(size, stream)
                 if addresses is not None:
                     return MultimemGraphBatch(
-                        self.lib, ctas, self.options, storage.streams, (*addresses, size),
+                        self.lib, ctas, options, storage.streams, (*addresses, size),
                         stream, tasks, group,
                         self._comm(group, stream.device),
                         started=event if self.graph_launch_first else None,
                     )
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("FSDP3 Plan capture requires FullCudaGraphWrapper")
-        queue = MultimemQueue(self.lib, ctas, len(tasks), stream.device, options=self.options)
+        queue = MultimemQueue(self.lib, ctas, len(tasks), stream.device, options=options)
         queue.launch(self._comm(group, stream.device), group, stream, event, tasks)
         return queue
 
@@ -447,7 +454,7 @@ class FSDP3Communication:
         work.target.add_(output)
         work.done = stream.record_event()
 
-    def _dispatch(self, compute, gathers, pipeline=None) -> None:
+    def _dispatch(self, compute, gathers, pipeline=None, *, bwd: bool = False) -> None:
         """Submit a hook's reductions, then its gathers, in stable rank order."""
         pending, self.pending = self.pending, []
         if not self.can_fuse:
@@ -481,7 +488,7 @@ class FSDP3Communication:
             batch = list(run)
             tasks = [entry[1] for entry in batch]
             with torch.cuda.nvtx.range("FSDP Multimem " + " | ".join(t.label for t in tasks)):
-                queue = self.native.enqueue(group, self.stream, self.started, tasks)
+                queue = self.native.enqueue(group, self.stream, self.started, tasks, bwd=bwd)
             if gate:
                 compute.wait_event(self.started)
                 gate = False
@@ -551,4 +558,4 @@ class FSDP3Communication:
                 ag = (weights.get_shard_from_local_buffer(), full)
                 label = pipeline.all_gather_nvtx_label([bucket_id], requested, bwd)
                 gathers.append((weights.data_parallel_group, key, ag, label))
-            self._dispatch(compute, gathers, pipeline)
+            self._dispatch(compute, gathers, pipeline, bwd=bwd)
