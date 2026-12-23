@@ -4824,7 +4824,15 @@ class GradReducePipeline:
                     self.grad_reduce_nvtx_label([bucket_id]),
                     defer=(
                         async_op and native.can_fuse and group.fsdp_unit_id is not None
-                        and ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
+                        # ZeRO-3 dispatches with prefetch. ZeRO-2 needs the next
+                        # backward layer gate to dispatch RS after strong sync.
+                        and (
+                            ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
+                            or (
+                                ddp_config.data_parallel_sharding_strategy == "optim_grads"
+                                and ddp_config.fsdp3_strong_sync
+                            )
+                        )
                     ),
                 )
                 self.bucket_status[bucket_id] = BucketStatus.COMMUNICATING

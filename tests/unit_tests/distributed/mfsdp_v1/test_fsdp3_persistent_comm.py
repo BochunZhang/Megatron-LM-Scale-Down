@@ -868,6 +868,7 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture, stra
     model.dist_index.use_hybrid_fsdp = False
     compute = Mock()
     native = model.param_and_grad_buffer.fsdp3_comm
+    native.flush.side_effect = lambda: events.append("flush-rs")
     streams = [
         model.side_stream_for_param_gather,
         model.side_stream_for_buffer_copy_and_grad_accum,
@@ -907,13 +908,44 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture, stra
         if capture:
             gate += [("fork", compute)] * len(streams)
         gate += [("join", stream) for stream in streams] + ["all-reduce", "ready"]
-    backward = [] if strategy == "optim_grads" else ["backward"]
+    backward = ["backward"]
+    if strategy == "optim_grads":
+        backward = ["flush-rs"] if enabled else []
     assert events == (gate + ["forward"]) * 2 + (gate + backward) * 2
     if reserve:
         factory.assert_called_once_with(1, "cpu")
         assert [c[0] for c in factory.return_value.method_calls] == ["start", "stop"] * 4
     else:
         factory.assert_not_called()
+
+
+@pytest.mark.parametrize("dispatch", ["layer", "evict", "tail", "no_sync", "non_unit", "warmup"])
+def test_zero2_persistent_rs_dispatch(monkeypatch, dispatch):
+    """Only registered layer buckets can wait for the next strong-sync gate."""
+    reducer, _, params, grads, log = _setup(monkeypatch)
+    buf = reducer.buffer
+    buf.ddp_config.data_parallel_sharding_strategy = "optim_grads"
+    buf.ddp_config.fsdp3_strong_sync = dispatch != "no_sync"
+    buf.already_registered = dispatch != "warmup"
+    if dispatch == "non_unit":
+        buf.parameter_groups[2].fsdp_unit_id = None
+    native = buf.fsdp3_comm
+    reducer.reduce_gradients([params[2]])
+    if dispatch in ("layer", "evict", "tail"):
+        assert not log and len(native.pending) == 1
+        assert grads[2].item() == 3
+        if dispatch == "layer":
+            native.flush()
+            assert log == ["start", "rs", "stop", "launch", ("ticket", 1), ("add", 7)]
+        elif dispatch == "evict":
+            reducer.wait_for_previous_grad_reduce(0)
+            assert not native.pending
+    else:
+        assert "rs" in log and not native.pending
+    reducer.reset()
+    assert not native.pending and not reducer.grad_reduce_queue
+    assert log.count("rs") == log.count("launch") == 1
+    assert grads[2].item() == 7
 
 
 def test_strong_sync_deferred_reduction_waits_for_layer_gate(monkeypatch):

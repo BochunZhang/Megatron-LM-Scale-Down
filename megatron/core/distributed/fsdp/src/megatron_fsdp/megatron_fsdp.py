@@ -666,6 +666,7 @@ class MegatronFSDP(torch.nn.Module):
         if sms and not (self.ddp_config.fsdp3_no_overlap and self.ddp_config.fsdp3_strong_sync):
             raise ValueError("Placeholder SMs require no-overlap and layer synchronization")
         sync_group = None
+        native = None
         if self.ddp_config.fsdp3_strong_sync:
             if (
                 self.data_parallel_sharding_strategy not in ("optim_grads_params", "optim_grads")
@@ -1077,7 +1078,11 @@ class MegatronFSDP(torch.nn.Module):
             """
             _sync_layer(module)
             if self.data_parallel_sharding_strategy == "optim_grads" and not self.cpu_offload_weight:
-                # ZeRO-2 retains the parameters synchronized after the optimizer step.
+                # ZeRO-2 has no backward AG to dispatch the previous layer's RS.
+                # Launch after the gate so it overlaps this layer's compute.
+                # The reduction queue still drains on eviction and backward exit.
+                if native is not None:
+                    native.flush()
                 return
             # Set the module's training state to PRE_BACKWARD.
             for sub_module in module.modules():
