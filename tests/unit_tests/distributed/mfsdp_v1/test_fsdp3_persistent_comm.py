@@ -950,6 +950,18 @@ def test_placeholder_stream_order(monkeypatch):
         sm_placeholder.SMPlaceholder(8, torch.device("cpu"))
     reservation = sm_placeholder.SMPlaceholder(2, torch.device("cpu"))
     extension.configure.assert_called_once()
+    from megatron.core.full_cuda_graph import FullCudaGraphWrapper
+
+    storage = SimpleNamespace(graph=None)
+    with monkeypatch.context() as patch:
+        patch.setattr(FullCudaGraphWrapper, "active_plan_storage", storage)
+        reservation.start()
+        reservation.stop()
+        assert events == []
+        storage.graph = object()
+        reservation.start()
+        reservation.stop()
+        assert len(events) == 3
     for _ in range(2):
         reservation.start()
         reservation.stop()
@@ -957,7 +969,7 @@ def test_placeholder_stream_order(monkeypatch):
         ("fork", compute, [0, 0]),
         ("start", (flags.data_ptr(), 2, 7, 8)),
         ("join", idle, [0, 1]),
-    ] * 2
+    ] * 3
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")

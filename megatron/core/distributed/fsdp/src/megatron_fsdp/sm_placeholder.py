@@ -35,8 +35,19 @@ class SMPlaceholder:
             # Shared by consecutive layers. The join in stop precedes the next reset.
             self.flags = torch.empty(2, dtype=torch.int32, device=device)
 
+    @staticmethod
+    def _warming_up() -> bool:
+        # Eager plan sizing can synchronize the device during first-use initialization.
+        # A resident CTA waiting for the post-layer hook would prevent that sync.
+        from megatron.core.full_cuda_graph import FullCudaGraphWrapper
+
+        storage = FullCudaGraphWrapper.active_plan_storage
+        return storage is not None and storage.graph is None
+
     def start(self) -> None:
         """Gate compute on all CTA arrivals, including during graph replay."""
+        if self._warming_up():
+            return
         compute = torch.cuda.current_stream(self.flags.device)
         self.flags.zero_()
         self.idle.wait_stream(compute)
@@ -46,5 +57,7 @@ class SMPlaceholder:
 
     def stop(self) -> None:
         """Signal release on the compute stream, then join the idle stream."""
+        if self._warming_up():
+            return
         self.flags[1:].fill_(1)
         torch.cuda.current_stream(self.flags.device).wait_stream(self.idle)
