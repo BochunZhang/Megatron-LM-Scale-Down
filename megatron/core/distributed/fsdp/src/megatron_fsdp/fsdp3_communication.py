@@ -175,6 +175,8 @@ class _NativeCollectives:
 
     options = MultimemOptions()
     backward_options: MultimemOptions | None = None
+    forward_options: MultimemOptions | None = None
+    forward_ctas: int | None = None
     plan_entry_size = 0
     graph_launch_first = False
     ce_ag = False
@@ -233,6 +235,21 @@ class _NativeCollectives:
             if overlap and self.ctas == 8:
                 raise ValueError("AG/RS overlap supports up to six CTAs per direction")
             bind_multimem(lib, self.options)
+            forward_ctas = os.environ.get("MCORE_FSDP_FWD_CTAS")
+            forward_pause = os.environ.get("MCORE_FSDP_FWD_AG_PAUSE_CYCLES")
+            if forward_ctas is not None or forward_pause is not None:
+                if not overlap or ag_warps or rs_warps:
+                    raise ValueError("Forward overrides require split CTA overlap")
+                if forward_ctas is not None:
+                    self.forward_ctas = int(forward_ctas)
+                    if self.forward_ctas not in (1, 2, 4, 6):
+                        raise ValueError("MCORE_FSDP_FWD_CTAS must be 1, 2, 4 or 6")
+                if forward_pause is not None:
+                    # Only pure forward AG uses this single-direction plan. Overlap
+                    # otherwise suppresses the pause on batches without an RS prefix.
+                    self.forward_options = replace(
+                        self.options, overlap=False, ag_cycles=int(forward_pause)
+                    )
             backward_pause = os.environ.get("MCORE_FSDP_BWD_AG_PAUSE_CYCLES")
             if backward_pause is not None:
                 self.backward_options = replace(self.options, ag_cycles=int(backward_pause))
@@ -261,6 +278,11 @@ class _NativeCollectives:
         # independent four-rank FSDP groups. Preserve explicit tuning overrides.
         options = self.backward_options if bwd and self.backward_options is not None else self.options
         ctas = self.ctas
+        # A standalone RS flush can arrive with bwd=False. Keep its RS resources.
+        if not bwd and (self.forward_ctas is not None or self.forward_options is not None):
+            if all(task.op is None for task in tasks):
+                ctas = self.forward_ctas or ctas
+                options = self.forward_options or options
         if ctas is None:
             ctas = 2
             if group.size() == 4:
