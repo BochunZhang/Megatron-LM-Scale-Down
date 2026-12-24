@@ -5,6 +5,7 @@
 #include <pybind11/pybind11.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -85,8 +86,28 @@ void waitReady(cudaStream_t stream, CUdeviceptr count, unsigned blocks) {
 void start(uintptr_t address, unsigned blocks, uintptr_t idle, uintptr_t compute) {
     auto stream = reinterpret_cast<cudaStream_t>(idle);
     auto flags = reinterpret_cast<unsigned*>(address);
-    fsdpPlaceholder<<<blocks, kThreads, kSharedBytes, stream>>>(flags);
-    check(cudaGetLastError());
+    // This extension launches outside NCCL. Explicitly cluster the two idle CTAs.
+    const char* cga = std::getenv("NCCL_CGA_CLUSTER_SIZE");
+    // Allow a matched independent-CTA control without changing NCCL itself.
+    if (const char* override_size = std::getenv("FSDP3_PLACEHOLDER_CLUSTER_SIZE")) {
+        cga = override_size;
+    }
+    if (blocks == 2 && cga && std::string(cga) == "2") {
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeClusterDimension;
+        attr.val.clusterDim = {2, 1, 1};
+        cudaLaunchConfig_t config{};
+        config.gridDim = dim3(blocks);
+        config.blockDim = dim3(kThreads);
+        config.dynamicSmemBytes = kSharedBytes;
+        config.stream = stream;
+        config.attrs = &attr;
+        config.numAttrs = 1;
+        check(cudaLaunchKernelEx(&config, fsdpPlaceholder, flags));
+    } else {
+        fsdpPlaceholder<<<blocks, kThreads, kSharedBytes, stream>>>(flags);
+        check(cudaGetLastError());
+    }
     try {
         waitReady(reinterpret_cast<cudaStream_t>(compute), address, blocks);
     } catch (...) {
