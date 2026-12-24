@@ -93,6 +93,26 @@ class FullyShardedDataParallel(_BaseDataParallel):
     }
 
     @staticmethod
+    def _resolve_fsdp_unit_modules(ddp_config, modules):
+        # Persistent ZeRO-2 RS needs layer buckets for the symmetric gradient pool
+        # even when there is no layer synchronization or parameter all-gather.
+        strategy = ddp_config.data_parallel_sharding_strategy
+        persistent_rs = strategy == "optim_grads" and ddp_config.fsdp3_persistent_kernel_rs_ag
+        if modules is not None:
+            if persistent_rs and not modules:
+                raise ValueError("Persistent FSDP2 reduce-scatter requires non-empty fsdp_unit_modules")
+            return modules
+        if (
+            strategy == "optim_grads_params"
+            or persistent_rs
+            or ddp_config.fsdp3_strong_sync
+            or ddp_config.fsdp_cpu_offload_weight
+            or ddp_config.fsdp_cpu_offload_grad
+        ):
+            return [TransformerLayer, MoETransformerLayer, MambaLayer]
+        return []
+
+    @staticmethod
     def _fine_grained_recurse_module_types(
         config: TransformerConfig, ddp_config: DistributedDataParallelConfig
     ) -> Tuple[Type[nn.Module], ...]:
@@ -168,18 +188,7 @@ class FullyShardedDataParallel(_BaseDataParallel):
         self.device = device if device else torch.device(f'cuda:{torch.cuda.current_device()}')
 
         cpu_offload = ddp_config.fsdp_cpu_offload_weight or ddp_config.fsdp_cpu_offload_grad
-        if fsdp_unit_modules is not None:
-            self.fsdp_unit_modules = fsdp_unit_modules
-        else:
-            # CPU offloading only applies to FSDP units, so they are also needed for optim(_grads).
-            if (
-                self.ddp_config.data_parallel_sharding_strategy == "optim_grads_params"
-                or self.ddp_config.fsdp3_strong_sync
-                or cpu_offload
-            ):
-                self.fsdp_unit_modules = [TransformerLayer, MoETransformerLayer, MambaLayer]
-            else:
-                self.fsdp_unit_modules = []
+        self.fsdp_unit_modules = self._resolve_fsdp_unit_modules(ddp_config, fsdp_unit_modules)
 
         if ddp_config.fsdp3_strong_sync and config.cuda_graph_impl not in ("none", "full_iteration"):
             raise ValueError("fsdp3_strong_sync supports eager execution or full_iteration graphs")

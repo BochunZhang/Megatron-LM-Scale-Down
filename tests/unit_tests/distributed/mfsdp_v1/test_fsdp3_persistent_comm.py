@@ -921,6 +921,29 @@ def test_strong_sync_layer_hooks(monkeypatch, enabled, no_overlap, capture, stra
         factory.assert_not_called()
 
 
+@pytest.mark.parametrize("sync", [False, True])
+def test_zero2_persistent_gradient_pool_units(sync):
+    """Persistent RS selects the same layer buckets with and without the sync gate."""
+    from megatron.core.distributed.fsdp import mcore_fsdp_adapter as adapter
+
+    resolve = adapter.FullyShardedDataParallel._resolve_fsdp_unit_modules
+    cfg = DistributedDataParallelConfig(
+        data_parallel_sharding_strategy="optim_grads",
+        fsdp3_persistent_kernel_rs_ag=True,
+        fsdp3_strong_sync=sync,
+        nccl_ub=True,
+    )
+    assert resolve(cfg, None) == [
+        adapter.TransformerLayer, adapter.MoETransformerLayer, adapter.MambaLayer
+    ]
+    assert resolve(cfg, [torch.nn.Linear]) == [torch.nn.Linear]
+    with pytest.raises(ValueError, match="non-empty fsdp_unit_modules"):
+        resolve(cfg, [])
+    assert cfg.fsdp3_strong_sync is sync
+    cfg.fsdp3_persistent_kernel_rs_ag = False
+    assert bool(resolve(cfg, None)) is sync
+
+
 @pytest.mark.parametrize("dispatch", ["layer", "evict", "tail", "no_sync", "non_unit", "warmup"])
 def test_zero2_persistent_rs_dispatch(monkeypatch, dispatch):
     """Only registered layer buckets can wait for the next strong-sync gate."""
