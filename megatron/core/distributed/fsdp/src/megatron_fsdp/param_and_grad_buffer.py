@@ -4452,6 +4452,7 @@ class GradReducePipeline:
         self.buffer = param_and_grad_buffer
         # Track the status of ongoing gradient reduce-scatter operations before optimizer step.
         self.grad_reduce_queue: list[_GradReduceBucket] = []
+        self._at_backward_tail = False
         self.bucket_status = {
             # All buckets are initially deallocated / empty after initialization
             # of ParamAndGradBuffer.
@@ -4478,6 +4479,16 @@ class GradReducePipeline:
             from .fsdp3_communication import FSDP3Communication
 
             self.buffer.fsdp3_comm = FSDP3Communication(self.buffer)
+            # The first trainable unit in forward order is the last one in backward.
+            # An embedding bucket may be reduced after it, outside any layer hook.
+            self._last_grad_unit = min(
+                (
+                    g.fsdp_unit_id
+                    for g in self.buffer.parameter_groups
+                    if g.fsdp_unit_id is not None and g.requires_grad
+                ),
+                default=None,
+            )
         self._nvtx_collective = (
             "AR" if self.buffer.ddp_config.data_parallel_sharding_strategy == "no_shard" else "RS"
         )
@@ -4521,6 +4532,7 @@ class GradReducePipeline:
     def reset(self):
         """Handle the processing tasks and reset the pipeline."""
         self.wait_for_previous_grad_reduce(0)
+        self._at_backward_tail = False
         self.buffer.grad_accumulation_events.clear()
         for bucket_id, grad_ready_params in enumerate(self.bucket_grad_ready_params):
             param_list = self.buffer.parameter_groups[bucket_id].params
@@ -4815,6 +4827,8 @@ class GradReducePipeline:
                     op = gradient_reduce_preprocessing(
                         bucket.data, gbuf.gradient_scaling_factor, ddp_config, allow_premul=False
                     )
+                if group.fsdp_unit_id is not None:
+                    self._at_backward_tail = group.fsdp_unit_id == self._last_grad_unit
                 work = native.reduce(
                     rs_group if rs_group is not None else gbuf.data_parallel_group,
                     bucket.data,
@@ -4822,6 +4836,7 @@ class GradReducePipeline:
                     gbuf.get_shard_from_local_buffer(),
                     op,
                     self.grad_reduce_nvtx_label([bucket_id]),
+                    tail=self._at_backward_tail,
                     defer=(
                         async_op and native.can_fuse and group.fsdp_unit_id is not None
                         # ZeRO-3 dispatches with prefetch. ZeRO-2 needs the next

@@ -221,7 +221,19 @@ def _setup(monkeypatch, *, persistent=True, launch=True, split=False, average=Fa
         queue.wait.side_effect = wait
         return queue
 
-    native = SimpleNamespace(launch=submit, enqueue=enqueue, ce_ag=False)
+    def standard(group, current, task):
+        assert current is stream and stack[-1] is stream
+        if task.op is None:
+            task.recv.fill_(9)
+            timeline.append("standard-ag")
+        else:
+            assert task.send.data_ptr() != task.recv.data_ptr()
+            expected = torch.distributed.ReduceOp.AVG if average else torch.distributed.ReduceOp.SUM
+            assert task.op == expected
+            task.recv.copy_((task.send.mean() if average else task.send.sum()).reshape(1))
+            timeline.append("standard-rs")
+
+    native = SimpleNamespace(launch=submit, enqueue=enqueue, launch_standard=standard, ce_ag=False)
     monkeypatch.setattr(comm, "_NativeCollectives", Mock(return_value=native))
 
     def record():
@@ -331,12 +343,100 @@ def test_mixed_session_waits_only_for_rs_tickets(monkeypatch):
 def test_ag_only_hook_starts_one_grid(monkeypatch, bwd):
     _, gather, _, _, log = _setup(monkeypatch)
     scheduler = gather.buffer.fsdp3_comm
-    scheduler.gather(gather, [0, 1], {0}, bwd=bwd)
-    scheduler.gather(gather, [2], set(), bwd=bwd)
+    buckets = [2, 1, 0] if bwd else [1, 2, 3]
+    scheduler.gather(gather, buckets[:2], {buckets[0]}, bwd=bwd)
+    scheduler.gather(gather, buckets[2:], set(), bwd=bwd)
     assert log == ["start", "ag", "ag", "stop", "launch", "start", "ag", "stop", "launch"]
-    for i in range(3):
+    for i in buckets:
         gather.wait_bucket_ready(i, bwd)
     assert log[-3:] == ["wait"] * 3
+
+
+@pytest.mark.parametrize("bwd,first,second", [(False, 0, 1), (True, 3, 2)])
+@pytest.mark.parametrize("launch", [False, True])
+def test_entry_demand_separate_from_prefetch(monkeypatch, bwd, first, second, launch):
+    """The same hook can request one layer and prefetch a different layer."""
+    _, gather, params, _, log = _setup(monkeypatch, launch=launch)
+    order = pipelines.PrefetchOrder
+    gather.all_gather_params(
+        [params[first]],
+        bwd=bwd,
+        prefetch=True,
+        suggested_AG_prefetch_size=2,
+        prefetch_order=order.BACKWARD_PASS_ORDER if bwd else order.FORWARD_PASS_ORDER,
+    )
+    assert log == ["standard-ag", ("done", 3), "start", "ag", "stop"] + (["launch"] if launch else [])
+    events = gather.param_gather_event_map
+    assert events[gather.get_bucket_key(first, bwd)][0] is not events[gather.get_bucket_key(second, bwd)][0]
+    for index in (first, second):
+        gather.wait_bucket_ready(index, bwd)
+    assert log[-2:] == ["wait", "wait"]
+
+
+@pytest.mark.parametrize("strategy", ["optim_grads_params", "optim_grads"])
+@pytest.mark.parametrize("average", [False, True])
+def test_standard_tail_keeps_previous_reduction_paced(monkeypatch, strategy, average):
+    reducer, gather, params, grads, log = _setup(monkeypatch, average=average)
+    cfg = reducer.buffer.ddp_config
+    cfg.data_parallel_sharding_strategy = strategy
+    cfg.fsdp3_strong_sync = True
+    reducer.reduce_gradients([params[1]])
+    if strategy == "optim_grads":
+        reducer.buffer.fsdp3_comm.flush()
+    else:
+        gather.all_gather_params([params[0]], bwd=True)
+    assert log.count("start") == 1 and "standard-rs" not in log
+    reducer.reduce_gradients([params[0]])
+    assert log.count("standard-rs") == 1
+    assert not reducer.buffer.fsdp3_comm.pending
+    assert grads[0].item() == grads[1].item() == 7
+    reducer.reset()
+    assert log.count("standard-rs") == 1 and not reducer.grad_reduce_queue
+
+
+@pytest.mark.parametrize("bwd,bucket", [(False, 0), (True, 3)])
+def test_prefetched_entry_does_not_reserve_a_plan(monkeypatch, bwd, bucket):
+    _, gather, _, _, log = _setup(monkeypatch, no_overlap=True)
+    gather.buffer.fsdp3_comm.gather(gather, [bucket], set(), bwd=bwd)
+    gather.wait_bucket_ready(bucket, bwd)
+    assert log == ["standard-ag", ("done", 3), "join-comm", "wait"]
+
+
+def test_non_unit_drain_resets_each_microbatch(monkeypatch):
+    reducer, _, params, grads, log = _setup(monkeypatch, average=True)
+    reducer.buffer.parameter_groups[3].fsdp_unit_id = None
+    for microbatch in range(2):
+        log.clear()
+        reducer.reduce_gradients([params[3]])
+        assert "rs" in log and "standard-rs" not in log
+        reducer.wait_for_previous_grad_reduce(0)
+        reducer.reduce_gradients([params[0]])
+        reducer.reduce_gradients([params[3]])
+        reducer.reset()
+        assert log.count("standard-rs") == 2
+        assert grads[0].item() == 3 + (microbatch + 1) * 4
+
+
+def test_edge_only_graph_uses_no_tunable_storage(monkeypatch):
+    """A one-layer graph must join its NCCL stream even without any persistent batches."""
+    from megatron.core import full_cuda_graph as cg
+
+    native = object.__new__(comm._NativeCollectives)
+    native.lib, native._comm = Mock(), Mock(return_value=17)
+    native.lib.ncclAllGather.return_value = native.lib.ncclReduceScatter.return_value = 0
+    native.plan_entry_size = 128
+    storage = cg._GraphPlanStorage()
+    monkeypatch.setattr(cg.FullCudaGraphWrapper, "active_plan_storage", storage)
+    stream = Mock(cuda_stream=42)
+    for op in (None, torch.distributed.ReduceOp.AVG):
+        task = Mock(op=op)
+        task.descriptor.return_value = SimpleNamespace(send=1, recv=2, count=64, dtype=9, op=4)
+        native.launch_standard(Mock(), stream, task)
+    assert storage.used == 0 and storage.streams == {stream}
+    native.lib.ncclAllGather.assert_called_once_with(1, 2, 64, 9, 17, 42)
+    native.lib.ncclReduceScatter.assert_called_once_with(1, 2, 64, 9, 4, 17, 42)
+    native.lib.ncclMultimemPlanRecord.assert_not_called()
+    native.lib.ncclMultimemStartEx.assert_not_called()
 
 
 def test_registration_switch(monkeypatch):
@@ -415,6 +515,14 @@ def test_native_buffers_and_events():
         assert (desc.count, desc.dtype, desc.op, desc.kind) == expected
         for buf in (send, recv):
             buf.record_stream.assert_called_once_with(args[1])
+    native.lib.ncclAllGather.return_value = native.lib.ncclReduceScatter.return_value = 0
+    native.options = multimem.MultimemOptions(overlap=True, ag_cycles=7168, rs_cycles=5120, qos=True)
+    native.launch_standard(*args[:2], multimem.MultimemTask(*ag, None, "entry"))
+    native.launch_standard(*args[:2], multimem.MultimemTask(*rs, "tail"))
+    native.lib.ncclAllGather.assert_called_once_with(1, 2, 128, 1, 17, 50)
+    native.lib.ncclReduceScatter.assert_called_once_with(3, 4, 64, 7, 0, 17, 50)
+    native.lib.ncclAllGatherConfig.assert_not_called()
+    native.lib.ncclReduceScatterConfig.assert_not_called()
     native.launch(*args, ag=ag)
     native.launch(*args, rs=rs)
     native.ce_multicast = native.ce_ag = True
@@ -743,6 +851,11 @@ def test_six_ctas_for_serial_and_split_multimem(monkeypatch):
 
     lib.ncclGetVersion.side_effect = version
     monkeypatch.setattr(comm, "_loaded_nccl", lambda: lib)
+    monkeypatch.delenv("NCCL_SYM_CTAS", raising=False)
+    monkeypatch.setenv("MCORE_FSDP_PERSISTENT_CTAS", "4")
+    assert comm._NativeCollectives(persistent=True, launch_first=False).ctas == 4
+    assert "NCCL_SYM_CTAS" not in comm.os.environ
+    monkeypatch.delenv("MCORE_FSDP_PERSISTENT_CTAS")
     monkeypatch.setenv("NCCL_SYM_CTAS", "6")
     assert comm._NativeCollectives(persistent=True, launch_first=False).ctas == 6
     assert comm._NativeCollectives(persistent=True, launch_first=False, overlap=True).ctas == 6

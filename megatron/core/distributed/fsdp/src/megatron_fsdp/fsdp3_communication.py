@@ -190,10 +190,13 @@ class _NativeCollectives:
         ce_multicast: bool = False, ce_bytes: int = 0,
     ) -> None:
         lib = self.lib = _loaded_nccl()
-        override = os.environ.get("NCCL_SYM_CTAS") if persistent else None
+        override = None
+        if persistent:
+            # Unlike NCCL_SYM_CTAS, this setting cannot constrain a stock edge collective.
+            override = os.environ.get("MCORE_FSDP_PERSISTENT_CTAS", os.environ.get("NCCL_SYM_CTAS"))
         self.ctas = int(override) if override is not None else None
         if self.ctas is not None and self.ctas not in (1, 2, 4, 6, 8):
-            raise ValueError("Persistent FSDP3 requires NCCL_SYM_CTAS in {1, 2, 4, 6, 8}")
+            raise ValueError("Persistent FSDP3 requires a CTA count in {1, 2, 4, 6, 8}")
         version = ct.c_int()
         if lib.ncclGetVersion(ct.byref(version)) or version.value < 23200:
             raise RuntimeError("FSDP3 launch events require NCCL 2.32 or newer")
@@ -235,6 +238,8 @@ class _NativeCollectives:
             if overlap and self.ctas == 8:
                 raise ValueError("AG/RS overlap supports up to six CTAs per direction")
             bind_multimem(lib, self.options)
+            lib.ncclAllGather.argtypes = [*ag, ptr, ptr]
+            lib.ncclReduceScatter.argtypes = [*rs, ptr, ptr]
             forward_ctas = os.environ.get("MCORE_FSDP_FWD_CTAS")
             forward_pause = os.environ.get("MCORE_FSDP_FWD_AG_PAUSE_CYCLES")
             if forward_ctas is not None or forward_pause is not None:
@@ -311,6 +316,26 @@ class _NativeCollectives:
         queue = MultimemQueue(self.lib, ctas, len(tasks), stream.device, options=options)
         queue.launch(self._comm(group, stream.device), group, stream, event, tasks)
         return queue
+
+    def launch_standard(self, group: dist.ProcessGroup, stream: torch.cuda.Stream, task: MultimemTask) -> None:
+        """Issue an ordinary NCCL collective without a persistent plan or launch policy."""
+        if self.plan_entry_size:
+            from megatron.core.full_cuda_graph import FullCudaGraphWrapper
+
+            storage = FullCudaGraphWrapper.active_plan_storage
+            if storage is not None:
+                # Rejoin even when there is no inner plan, without reserving a
+                # descriptor that the replay tuning code could subsequently edit.
+                storage.streams.add(stream)
+        desc = task.descriptor(group, stream)
+        comm = self._comm(group, stream.device)
+        args = (desc.send, desc.recv, desc.count, desc.dtype)
+        if task.op is None:
+            result = self.lib.ncclAllGather(*args, comm, stream.cuda_stream)
+        else:
+            result = self.lib.ncclReduceScatter(*args, desc.op, comm, stream.cuda_stream)
+        if result:
+            raise RuntimeError(f"FSDP edge collective failed ({result}): {self.lib.ncclGetErrorString(result)!r}")
 
     def launch(self, group, stream, event, *, ag=None, rs=None) -> None:
         """Submit exactly one operation, without opening a PyTorch coalescing group."""
@@ -439,6 +464,9 @@ class FSDP3Communication:
             self.started = torch.cuda.Event(enable_timing=False)
             self.started.record(self.stream)
         self.pending: list[_Reduction] = []
+        # Unit ids follow module order. Each unit can span several buckets.
+        units = [g.fsdp_unit_id for g in buffer.parameter_groups if g.fsdp_unit_id is not None]
+        self._entry_unit = (min(units, default=None), max(units, default=None))
 
     @property
     def can_fuse(self) -> bool:
@@ -459,9 +487,21 @@ class FSDP3Communication:
         if self.launch_first:
             compute.wait_event(self.started)
 
-    def reduce(self, group, source, shard, target, op, label, *, defer: bool) -> _Reduction:
-        """Defer layer reductions until the next communication hook or eviction."""
+    def reduce(self, group, source, shard, target, op, label, *, defer: bool, tail: bool = False) -> _Reduction:
+        """Defer inner reductions and issue the backward drain on the ordinary NCCL path."""
         work = _Reduction(self, group, source, shard, target, op, label)
+        if tail and self.can_fuse:
+            # No subsequent layer can cover this RS. Retire earlier work in order.
+            self.flush()
+            compute = torch.cuda.current_stream()
+            with torch.cuda.stream(self.stream), torch.cuda.nvtx.range("FSDP standard " + label):
+                # Keep the full gradient unchanged until its bucket can be recycled.
+                output = torch.empty_like(shard)
+                self.native.launch_standard(group, self.stream, MultimemTask(source, output, op, label))
+                self._accumulate(work, output, self.stream)
+            if self.no_overlap and compute is not self.stream:
+                compute.wait_stream(self.stream)
+            return work
         self.pending.append(work)
         if not defer:
             self.flush()
@@ -556,6 +596,7 @@ class FSDP3Communication:
         self.stream.wait_stream(compute)
         with torch.cuda.stream(self.stream):
             gathers = []
+            entry = []
             for bucket_id in bucket_ids:
                 key = pipeline.get_bucket_key(bucket_id, bwd)
                 pipeline.bucket_can_be_released[key] = False
@@ -579,5 +620,20 @@ class FSDP3Communication:
                 full = weights.fetch_bucket(set_param_data=True).data
                 ag = (weights.get_shard_from_local_buffer(), full)
                 label = pipeline.all_gather_nvtx_label([bucket_id], requested, bwd)
-                gathers.append((weights.data_parallel_group, key, ag, label))
+                # Match the actual entry unit even if an earlier hook prefetched
+                # it. Other units in this hook retain their own tuning and event.
+                unit = self.buffer.parameter_groups[bucket_id].fsdp_unit_id
+                if self.can_fuse and unit is not None and unit == self._entry_unit[bwd]:
+                    entry.append((weights.data_parallel_group, key, ag, label))
+                else:
+                    gathers.append((weights.data_parallel_group, key, ag, label))
+            if entry:
+                if self.pending:
+                    self._dispatch(compute, [], bwd=bwd)
+                for group, key, ag, label in entry:
+                    with torch.cuda.nvtx.range("FSDP standard " + label):
+                        self.native.launch_standard(group, self.stream, MultimemTask(*ag, None, label))
+                    pipeline._track_bucket_gather(key, self.stream.record_event())
+                if self.no_overlap and compute is not self.stream:
+                    compute.wait_stream(self.stream)
             self._dispatch(compute, gathers, pipeline, bwd=bwd)
