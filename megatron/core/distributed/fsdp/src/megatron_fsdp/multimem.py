@@ -98,8 +98,12 @@ class MultimemOptions:
 
     def __post_init__(self) -> None:
         if self.ag_warps or self.rs_warps:
-            if not self.overlap or min(self.ag_warps, self.rs_warps) <= 0 or self.ag_warps + self.rs_warps not in (8, 16):
-                raise ValueError("AG and RS warps require overlap and positive counts summing to 8 or 16")
+            if (
+                not self.overlap
+                or min(self.ag_warps, self.rs_warps) <= 0
+                or (self.ag_warps + self.rs_warps not in (8, 16) and (self.ag_warps, self.rs_warps) != (6, 6))
+            ):
+                raise ValueError("AG and RS warps require overlap and positive counts summing to 8 or 16, or 6+6")
         if not all(0 <= n <= 0xFFFFFFFF for n in (self.ag_cycles, self.rs_cycles)):
             raise ValueError("Multimem pauses must fit unsigned 32-bit SM cycles")
 

@@ -172,7 +172,7 @@ class DistributedDataParallelConfig:
     """AG warps per CTA in mixed batches. Set both counts to zero for legacy scheduling."""
 
     fsdp3_rs_warps: int = 0
-    """RS warps per CTA. Positive AG and RS counts must sum to 16."""
+    """RS warps per CTA. Positive counts must total 8 or 16, or use 6+6 with a compatible NCCL build."""
 
     fsdp_all_gather_only: bool = False
     """Benchmark only. Accumulate local gradient shards without cross-rank reduction."""

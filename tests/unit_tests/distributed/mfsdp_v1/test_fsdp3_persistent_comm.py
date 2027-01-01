@@ -723,13 +723,13 @@ def test_qos_requires_supported_nccl_and_balanced_references(monkeypatch):
         multimem._read_qos()
 
 
-@pytest.mark.parametrize("ag,rs", [(0, 16), (8, 7), (-1, 17), (16, 0)])
+@pytest.mark.parametrize("ag,rs", [(0, 16), (5, 7), (8, 7), (-1, 17), (16, 0)])
 def test_invalid_warp_layout(ag, rs):
     with pytest.raises(ValueError, match="warps"):
         multimem.MultimemOptions(overlap=True, ag_warps=ag, rs_warps=rs)
 
 
-@pytest.mark.parametrize("layout", [(), (8, 8)])
+@pytest.mark.parametrize("layout", [(), (8, 8), (6, 6), (4, 4)])
 @pytest.mark.parametrize("first", [False, True])
 @pytest.mark.parametrize("bwd", [False, True])
 def test_graph_plan_uses_captured_addresses_and_joins_streams(monkeypatch, layout, first, bwd):
