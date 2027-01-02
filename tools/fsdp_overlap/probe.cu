@@ -17,10 +17,10 @@ __device__ __forceinline__ uint64_t now() {
 
 // Independent synthetic AG stores and RS loads use disjoint rank slices.
 // Parked CTAs launch the exact same binary, geometry and register allocation.
-__global__ void traffic(State* state, State* mc, unsigned rank, unsigned size, int busy) {
+__global__ void traffic(State* state, State* mc, unsigned rank, unsigned size, int busy, bool agOnly) {
   auto local = reinterpret_cast<uint4*>(reinterpret_cast<char*>(state) + 4096);
   auto multi = reinterpret_cast<uint4*>(reinterpret_cast<char*>(mc) + 4096);
-  unsigned half = blockDim.x / 2;
+  unsigned half = agOnly ? blockDim.x : blockDim.x / 2;
   unsigned index = blockIdx.x * half + threadIdx.x % half;
   unsigned stride = gridDim.x * half;
   uint64_t start = now();
@@ -78,11 +78,11 @@ int fsdpProbe(void* raw, void* multicast, int rank, int size, int ctas, int warp
   attrs[1].val.clusterSchedulingPolicyPreference = cudaClusterSchedulingPolicySpread;
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(ctas);
-  config.blockDim = dim3(64 * warps);
+  config.blockDim = dim3(warps ? 64 * warps : 512);
   config.stream = stream;
   config.attrs = attrs;
   config.numAttrs = 2;
-  TRY(cudaLaunchKernelEx(&config, traffic, s, mc, unsigned(rank), unsigned(size), busy));
+  TRY(cudaLaunchKernelEx(&config, traffic, s, mc, unsigned(rank), unsigned(size), busy, warps == 0));
   TRY(cudaGetLastError());
   return 0;
 }

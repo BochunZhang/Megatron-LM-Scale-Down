@@ -304,6 +304,8 @@ class _NativeCollectives:
             storage = FullCudaGraphWrapper.active_plan_storage
             if storage is not None:
                 if self.overlap_specification and storage.training:
+                    if not options.ag_warps and any(task.op is not None for task in tasks):
+                        raise ValueError("AG-only capture received an RS task")
                     storage.register_overlap(
                         self.overlap_specification, self.lib, self._comm(group, stream.device),
                         group.size(), ctas, options.ag_warps,
@@ -457,7 +459,8 @@ class FSDP3Communication:
         if specification is not None and not (
             specification and cfg.megatron_fsdp_cuda_graph_mode and self.persistent
             and self.launch_first and cfg.fsdp3_strong_sync
-            and cfg.fsdp3_ag_warps == cfg.fsdp3_rs_warps in (4, 6, 8)
+            and (cfg.fsdp3_ag_warps == cfg.fsdp3_rs_warps in (4, 6, 8)
+                 or (cfg.fsdp_all_gather_only and not cfg.fsdp3_ag_warps and not cfg.fsdp3_rs_warps))
             and not cfg.fsdp3_enable_qos_tensor_parallel_awareness
         ):
             raise ValueError("Overlap specification requires a synchronized paired persistent graph")

@@ -1133,7 +1133,9 @@ def validate_args(args, defaults={}):
     if args.fsdp_overlap_specification is not None and not (
         args.fsdp_overlap_specification and args.use_megatron_fsdp
         and args.cuda_graph_impl == "full_iteration" and args.cuda_graph_warmup_steps > 0
-        and args.fsdp3_ag_warps == args.fsdp3_rs_warps in (4, 6, 8)
+        and (args.fsdp3_ag_warps == args.fsdp3_rs_warps in (4, 6, 8)
+             or (args.fsdp_all_gather_only and args.fsdp3_persistent_kernel_rs_ag
+                 and not args.fsdp3_ag_rs_overlap))
         and args.fsdp3_launch_comm_first and args.fsdp3_strong_sync
         and not args.fsdp3_enable_qos_tensor_parallel_awareness
     ):

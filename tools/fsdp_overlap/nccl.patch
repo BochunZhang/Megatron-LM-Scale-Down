@@ -225,7 +225,15 @@
      const bool both = i < nr && i < na;
      if constexpr (Paired) {
        if (both && threadIdx.x < opts.warps.ag) pairs[threadIdx.x].init();
-@@ -495,7 +564,7 @@
+@@ -488,14 +557,14 @@
+     __syncthreads();
+     uint64_t start = 0;
+     if (active) {
+-      WarpLayout w = task[lane].warps;
++      WarpLayout w = opts.requests ? opts.warps : task[lane].warps;
+       WarpSlice slice{int(threadIdx.x) - int(lane * w.ag * WARP_SIZE), int((lane ? w.rs : w.ag) * WARP_SIZE)};
+       unsigned cycles = opts.plan ? opts.plan[idx].pauseCycles : (lane ? opts.rsCycles : opts.agCycles);
+       bool qos = opts.plan ? opts.plan[idx].qos != 0 : (opts.qosMask & (1u << lane)) != 0;
        if (!opts.plan && !slice.tid) start = stamp();
        if constexpr (Paired) {
          auto* pair = both ? &pairs[slice.tid / WARP_SIZE] : nullptr;
@@ -265,11 +273,16 @@
    runWarpBatch<true>(initial, queue, count, opts);
  }
  
-@@ -672,6 +758,11 @@
+@@ -672,9 +758,25 @@
    return ncclParamMultimemMbarrier() == 1;
  }
  
 +static thread_local unsigned* captureRequests;
++static thread_local bool agOnly;
++extern "C" __attribute__((visibility("default"))) void ncclFsdpOverlapAgV1(unsigned* requests) {
++  captureRequests = requests;
++  agOnly = requests != nullptr;
++}
 +extern "C" __attribute__((visibility("default"))) void ncclFsdpOverlapV1(unsigned* requests) {
 +  captureRequests = requests;
 +}
@@ -277,7 +290,16 @@
  ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue, uint32_t capacity, int ctas,
                                  cudaStream_t stream, cudaEvent_t started, MultimemOptions options,
                                  MultimemLaunchPolicy policy) {
-@@ -711,7 +802,9 @@
++  if (agOnly && options.plan) {
++    // Preserve the serial AG grid width. The RS cohort is empty.
++    if (options.rsPrefix || options.warps.ag) return ncclInvalidArgument;
++    options.warps = {16, 0};
++    policy.kind = MultimemPlanKind::Generic;
++  }
+   int blocks = options.rsPrefix ? 2 * ctas : ctas;
+   const void* kernel = options.plan ? (const void*)ncclSymkDevKernel_Persistent_Multimem_Plan
+                                     : (const void*)ncclSymkDevKernel_Persistent_Multimem_Kernel;
+@@ -711,7 +813,9 @@
    const int64_t domain = ncclParamMemSyncDomain();
    if (domain != 0 && domain != 1) return ncclInvalidArgument;
    MultimemLaunchAttrs attributes;
@@ -288,7 +310,7 @@
    cudaLaunchConfig_t launch{};
    launch.gridDim = dim3(blocks);
    launch.blockDim = dim3(options.warps.ag ? (options.warps.ag + options.warps.rs) * WARP_SIZE : Threads);
-@@ -742,9 +835,18 @@
+@@ -742,9 +846,18 @@
  
    Phase initial{};
    initPhase(initial, *dev, ctas);

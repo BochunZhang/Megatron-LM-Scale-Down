@@ -123,7 +123,7 @@ def _inventory(driver, graph):
         row.get("partial", []).sort()
     names = [row.get("name") for row in rows]
     if not names.count(RESUME) or names.count(RESUME) != names.count(PAIRED):
-        raise ValueError("No paired mbarrier plan captured with the overlap extension")
+        raise ValueError("No controlled multimem plan captured with the overlap extension")
     return nodes, rows
 
 
@@ -302,7 +302,7 @@ class OverlapController:
         self.peer = peer.value
         self.driver = ct.CDLL("libcuda.so.1")
         self.requests, self.window, self.mc = PTR(), PTR(), PTR()
-        self.bind = lib.ncclFsdpOverlapV1
+        self.bind = lib.ncclFsdpOverlapV1 if warps else lib.ncclFsdpOverlapAgV1
         self.bind.restype = None
         if lib.ncclMultimemWarpMbarrier() != 1:
             raise ValueError("Set NCCL_MULTIMEM_MBARRIER=1 with the overlap NCCL build")
