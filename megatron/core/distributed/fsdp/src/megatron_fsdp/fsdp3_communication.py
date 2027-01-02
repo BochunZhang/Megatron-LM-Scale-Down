@@ -514,6 +514,12 @@ class FSDP3Communication:
     def reduce(self, group, source, shard, target, op, label, *, defer: bool, tail: bool = False) -> _Reduction:
         """Defer inner reductions and issue the backward drain on the ordinary NCCL path."""
         work = _Reduction(self, group, source, shard, target, op, label)
+        if getattr(self.native, "overlap_specification", None) and group.size() == 1:
+            # EP can consume the whole world. Preprocessing has already applied
+            # the gradient scale, and a singleton SUM/AVG is the identity.
+            with torch.cuda.stream(self.stream):
+                self._accumulate(work, source.view_as(shard), self.stream)
+            return work
         if tail and self.can_fuse:
             # No subsequent layer can cover this RS. Retire earlier work in order.
             self.flush()
@@ -643,6 +649,12 @@ class FSDP3Communication:
                     allocator.memory_buffer = self.native.proxy
                 full = weights.fetch_bucket(set_param_data=True).data
                 ag = (weights.get_shard_from_local_buffer(), full)
+                if getattr(self.native, "overlap_specification", None) and weights.data_parallel_group.size() == 1:
+                    # Keep local experts out of the dense communicator's NVLS
+                    # plan while retaining the per-bucket readiness event.
+                    full.copy_(ag[0].view_as(full))
+                    pipeline._track_bucket_gather(key, self.stream.record_event())
+                    continue
                 label = pipeline.all_gather_nvtx_label([bucket_id], requested, bwd)
                 # Match the actual entry unit even if an earlier hook prefetched
                 # it. Other units in this hook retain their own tuning and event.
