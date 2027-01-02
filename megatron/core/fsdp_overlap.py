@@ -337,8 +337,23 @@ class OverlapController:
             return
         if self.spec["digest"] != digest:
             raise RuntimeError("Training DAG changed since calibration")
-        for name in self.plans:
-            _check(self.tool.fsdpCheck(name.encode()))
+        # Driver graph nodes are authoritative, including functions loaded by
+        # another module with the same mangled name. Bind every distinct handle.
+        ctx = PTR()
+        _check(self.driver.cuCtxGetCurrent(ct.byref(ctx)))
+        for name, plan in self.plans.items():
+            seen = set()
+            for index, _, _ in plan:
+                params = _Params()
+                _check(self.driver.cuGraphKernelNodeGetParams_v2(
+                    PTR(nodes[index]), ct.byref(params)
+                ))
+                if params.func in seen:
+                    continue
+                status = self.tool.fsdpBind(name.encode(), ctx, PTR(params.func))
+                if status:
+                    raise RuntimeError(f"NVBit binding failed for node {index} {name}: {status}")
+                seen.add(params.func)
         for i, r in self.edges:
             src, dst = PTR(nodes[i]), PTR(nodes[r])
             _check(
