@@ -309,6 +309,9 @@ class OverlapController:
             raise ValueError("Set NCCL_MULTIMEM_MBARRIER=1 with the overlap NCCL build")
         self.spec = {} if self.inventory else json.loads(self.path.read_text())
         self.measure = self.spec.get("mode") == "measure"
+        self.direct_dispatch = (
+            os.environ.get("FSDP_DISPATCH_ONLY") == "1" and not self.inventory and not self.measure
+        )
         self.actions = {}
         for entry in self.spec.get("targets", []):
             i = entry["node"]
@@ -357,6 +360,11 @@ class OverlapController:
         if self.inventory:
             data = dict(config=self.config, nodes=rows, digest=digest, targets=[], mode="measure")
             self.path.write_text(json.dumps(data, indent=2))
+            return
+        if self.direct_dispatch:
+            # A directed intervention on the actual launch-ready branch, not a
+            # prediction from the synthetic contention measurements.
+            self._install_dispatch_edges(graph, nodes, rows)
             return
         if self.spec["digest"] != digest:
             mapping = _rebind(self.spec["nodes"], rows, self.actions)
@@ -474,6 +482,53 @@ class OverlapController:
             self.threshold = self.spec["threshold"]
             if not (type(self.repeats) is int and self.repeats >= 3 and 0 < self.threshold < 1):
                 raise ValueError("Invalid probe configuration")
+
+    def _install_dispatch_edges(self, graph, nodes, rows):
+        if not self.graph_edges or self.config["warps"]:
+            raise ValueError("Dispatch-only requires the AG-only graph service")
+        lib = ct.CDLL(os.environ["FSDP_GRAPH_EDGES"])
+        handle = PTR(graph.raw_cuda_graph())
+        resets = {tuple(r["parents"]) for r in rows if r.get("name") == PAIRED}
+        children = defaultdict(list)
+        for i, row in enumerate(rows):
+            for parent in row["parents"]:
+                if parent not in row.get("partial", []):
+                    children[parent].append(i)
+
+        def add(src, dst):
+            _check(self.driver.cuGraphAddDependencies_v2(
+                handle, ct.byref(src), ct.byref(dst), None, ct.c_size_t(1)
+            ))
+
+        def edge(parent, acquire, release):
+            result = PTR()
+            _check(lib.fsdpGraphEdge(
+                handle, PTR(nodes[parent]), ct.byref(result), self.requests, self.mc,
+                acquire, release,
+            ))
+            return result
+
+        targets = []
+        for i, row in enumerate(rows):
+            if row.get("name") != "nccl_ep_jit_ht_dispatch_kernel" or row["dims"][3] != 128:
+                continue
+            ready = [j for j in row["parents"] if rows[j]["kind"] == 12
+                     and tuple(rows[j]["parents"]) in resets]
+            if len(ready) != 1 or row.get("partial") or not children[i]:
+                continue
+            start = edge(ready[0], ACTIONS["global"], 0)
+            for parent in row["parents"]:
+                if parent != ready[0]:
+                    add(PTR(nodes[parent]), start)
+            add(start, PTR(nodes[i]))
+            stop = edge(i, 0, ACTIONS["global"])
+            for child in children[i]:
+                add(stop, PTR(nodes[child]))
+            targets.append(i)
+        if not targets:
+            raise RuntimeError("No NCCL-EP Dispatch follows an AG launch-ready edge")
+        self.path.with_suffix(".dispatch.json").write_text(json.dumps(targets))
+        logging.getLogger(__name__).info("Directed NCCL-EP Dispatch windows: %d", len(targets))
 
     def replay(self, graph):
         """Activate instrumentation only over the retained training graph."""
