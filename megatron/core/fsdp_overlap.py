@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import statistics
 from collections import defaultdict
 from graphlib import TopologicalSorter
@@ -342,6 +343,7 @@ class OverlapController:
         _check(lib.ncclGetLsaMultimemDevicePointer(self.window, ct.c_size_t(0), ct.byref(self.mc)))
         if not self.mc.value:
             raise RuntimeError("No LSA multicast window")
+        self.graph_edges = bool(os.environ.get("FSDP_GRAPH_EDGES")) and not self.measure
         self.tables = {}
         self.verify = True
         _live = self
@@ -370,7 +372,7 @@ class OverlapController:
             self.actions = {j: self.actions[i] for i, j in mapping.items()}
             self.spec.update(nodes=rows, digest=digest)
             self.plans, self.edges = compile_policy(rows, self.actions)
-        if not self.inventory and self.plans:
+        if not self.inventory and self.plans and not self.graph_edges:
             self.tool = ct.CDLL(None)
             self.active = torch.zeros(1, device="cuda", dtype=torch.int32)
             for name, plan in self.plans.items():
@@ -398,7 +400,11 @@ class OverlapController:
         # another module with the same mangled name. Bind every distinct handle.
         ctx = PTR()
         _check(self.driver.cuCtxGetCurrent(ct.byref(ctx)))
+        if self.graph_edges:
+            self.tool = ct.CDLL(os.environ["FSDP_GRAPH_EDGES"])
         for name, plan in self.plans.items():
+            if self.graph_edges:
+                break
             seen = set()
             for index, _, _ in plan:
                 params = _Params()
@@ -421,6 +427,22 @@ class OverlapController:
                     children[parent].append(j)
         finished = {}
         for name, plan in self.plans.items():
+            if self.graph_edges:
+                for index, acquire, release in plan:
+                    if not (acquire or release):
+                        continue
+                    node = PTR()
+                    _check(self.tool.fsdpGraphEdge(
+                        handle, PTR(nodes[index]), ct.byref(node), self.requests,
+                        self.mc, acquire, release,
+                    ))
+                    finished[index] = node
+                    for child in children[index]:
+                        dst = PTR(nodes[child])
+                        _check(self.driver.cuGraphAddDependencies_v2(
+                            handle, ct.byref(node), ct.byref(dst), None, ct.c_size_t(1)
+                        ))
+                continue
             if not _dynamic(name):
                 continue
             for ordinal, (index, _, _) in enumerate(plan):
