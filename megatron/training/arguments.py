@@ -1117,8 +1117,11 @@ def validate_args(args, defaults={}):
         os.environ["NCCL_CE_MC_SELF_IMPORT"] = "1"
 
     if args.fsdp3_ag_warps or args.fsdp3_rs_warps:
-        if min(args.fsdp3_ag_warps, args.fsdp3_rs_warps) <= 0 or args.fsdp3_ag_warps + args.fsdp3_rs_warps not in (8, 16):
-            raise ValueError("FSDP3 AG and RS warps must be positive and sum to 8 or 16")
+        if (args.fsdp3_ag_warps, args.fsdp3_rs_warps) != (6, 6) and (
+            min(args.fsdp3_ag_warps, args.fsdp3_rs_warps) <= 0
+            or args.fsdp3_ag_warps + args.fsdp3_rs_warps not in (8, 16)
+        ):
+            raise ValueError("FSDP3 AG and RS warps must be positive and sum to 8 or 16, or be 6+6")
         args.fsdp3_ag_rs_overlap = True
     if args.fsdp3_ag_rs_overlap or args.fsdp3_enable_qos_tensor_parallel_awareness:
         args.fsdp3_persistent_kernel_rs_ag = True
@@ -1126,6 +1129,16 @@ def validate_args(args, defaults={}):
         args.tensor_model_parallel_size < 2 or not args.tp_comm_overlap or not args.sequence_parallel
     ):
         raise ValueError("FSDP3 TP QoS requires TP > 1, sequence parallelism and TP overlap.")
+
+    if args.fsdp_overlap_specification is not None and not (
+        args.fsdp_overlap_specification and args.use_megatron_fsdp
+        and args.cuda_graph_impl == "full_iteration" and args.cuda_graph_warmup_steps > 0
+        and args.fsdp3_ag_warps == args.fsdp3_rs_warps in (4, 6, 8)
+        and args.fsdp3_launch_comm_first and args.fsdp3_strong_sync
+        and not args.fsdp3_enable_qos_tensor_parallel_awareness
+    ):
+        raise ValueError("--fsdp-overlap-specification requires full_iteration, warmup, "
+                         "Megatron FSDP, symmetric mbarrier warps, comm first, strong sync and no TP QoS")
 
     if args.fsdp3_persistent_kernel_rs_ag or args.fsdp3_launch_comm_first or args.fsdp3_strong_sync:
         if not args.use_megatron_fsdp or args.data_parallel_sharding_strategy not in ("optim_grads", "optim_grads_params"):
@@ -3653,6 +3666,11 @@ def _add_experimental_args(parser):
         "--fsdp3-strong-sync",
         action="store_true",
         help="Synchronize GPUs with stream events and an all-reduce before each FSDP3 layer.",
+    )
+    group.add_argument(
+        "--fsdp-overlap-specification",
+        type=str,
+        help="Static FSDP overlap policy JSON or inventory:<path>. Supports {rank} in paths.",
     )
     group.add_argument(
         "--fsdp3-launch-comm-first",

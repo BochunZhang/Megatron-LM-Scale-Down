@@ -178,6 +178,7 @@ class _NativeCollectives:
     forward_options: MultimemOptions | None = None
     forward_ctas: int | None = None
     plan_entry_size = 0
+    overlap_specification = None
     graph_launch_first = False
     ce_ag = False
     ce_multicast = False
@@ -302,15 +303,29 @@ class _NativeCollectives:
 
             storage = FullCudaGraphWrapper.active_plan_storage
             if storage is not None:
+                if self.overlap_specification and storage.training:
+                    storage.register_overlap(
+                        self.overlap_specification, self.lib, self._comm(group, stream.device),
+                        group.size(), ctas, options.ag_warps,
+                    )
                 size = self.plan_entry_size * len(tasks)
                 addresses = storage.reserve(size, stream)
                 if addresses is not None:
-                    return MultimemGraphBatch(
-                        self.lib, ctas, options, storage.streams, (*addresses, size),
-                        stream, tasks, group,
-                        self._comm(group, stream.device),
-                        started=event if self.graph_launch_first else None,
-                    )
+                    # Backward may submit from an autograd worker. Bind NCCL's
+                    # thread-local policy only around the actual record call.
+                    controller = getattr(storage, "controller", None)
+                    if controller is not None:
+                        controller.bind(controller.requests)
+                    try:
+                        return MultimemGraphBatch(
+                            self.lib, ctas, options, storage.streams, (*addresses, size),
+                            stream, tasks, group,
+                            self._comm(group, stream.device),
+                            started=event if self.graph_launch_first else None,
+                        )
+                    finally:
+                        if controller is not None:
+                            controller.bind(None)
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("FSDP3 Plan capture requires FullCudaGraphWrapper")
         queue = MultimemQueue(self.lib, ctas, len(tasks), stream.device, options=options)
@@ -438,6 +453,14 @@ class FSDP3Communication:
             raise ValueError(
                 "Persistent RS/AG owns gradient accumulation order. Disable separate gather ordering."
             )
+        specification = getattr(cfg, "fsdp_overlap_specification", None)
+        if specification is not None and not (
+            specification and cfg.megatron_fsdp_cuda_graph_mode and self.persistent
+            and self.launch_first and cfg.fsdp3_strong_sync
+            and cfg.fsdp3_ag_warps == cfg.fsdp3_rs_warps in (4, 6, 8)
+            and not cfg.fsdp3_enable_qos_tensor_parallel_awareness
+        ):
+            raise ValueError("Overlap specification requires a synchronized paired persistent graph")
         if cfg.megatron_fsdp_cuda_graph_mode and not self.persistent:
             raise ValueError("Full iteration FSDP3 requires persistent mode")
         self.native = _NativeCollectives(
@@ -451,6 +474,7 @@ class FSDP3Communication:
             ce_bytes=cfg.fsdp3_enable_copy_engine_multimem_allgather_granularity,
         )
         if cfg.megatron_fsdp_cuda_graph_mode:
+            self.native.overlap_specification = specification
             self.native.graph_launch_first = self.launch_first
             self.native.plan_entry_size = bind_multimem_plan(
                 self.native.lib, launch_first=self.launch_first

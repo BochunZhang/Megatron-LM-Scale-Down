@@ -4130,6 +4130,11 @@ def train(
     if args.rl_profile:
         shutdown_rl_profiler()
 
+    if getattr(args, "fsdp_overlap_specification", None):
+        from megatron.core.fsdp_overlap import close_overlap
+
+        close_overlap()
+
     # If any exit conditions (signal handler, duration, iterations) have been reached, exit.
     if should_exit:
         # Deregister NCCL user-buffer memory pools before exit.

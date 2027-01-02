@@ -138,7 +138,16 @@ class StaticBufferLoader:
 class _GraphPlanStorage:
     """Size static metadata during warmup, then encode actual graph tensor addresses."""
 
-    def __init__(self, graph=None, capacity=0):
+    def register_overlap(self, *settings):
+        """Require a single communication domain throughout capture and replay."""
+        if self.overlap is not None and self.overlap != settings:
+            raise ValueError("FSDP overlap requires one stable communicator and launch configuration")
+        self.overlap = settings
+
+    def __init__(self, graph=None, capacity=0, *, training=False):
+        self.controller = None
+        self.training = training
+        self.overlap = None
         self.used = 0
         self.graph = graph
         self.capacity = capacity
@@ -185,6 +194,8 @@ class FullCudaGraphWrapper:
         self.forward_backward_func = forward_backward_func
         self.static_loader = StaticBufferLoader()
         self._plan_bytes = {}
+        self._overlap = None
+        self._overlap_controller = None
         self.cuda_graph_warmup_steps = cuda_graph_warmup_steps
         self.use_single_mempool = use_single_mempool
 
@@ -268,14 +279,23 @@ class FullCudaGraphWrapper:
                 )
             torch.distributed.barrier()
             assert FullCudaGraphWrapper.cuda_graph[training_str] is None
-            FullCudaGraphWrapper.cuda_graph[training_str] = torch.cuda.CUDAGraph()
+            controller = None
+            if training and self._overlap:
+                from megatron.core.fsdp_overlap import OverlapController
+
+                controller = OverlapController(*self._overlap)
+            FullCudaGraphWrapper.cuda_graph[training_str] = (
+                torch.cuda.CUDAGraph(keep_graph=True) if controller else torch.cuda.CUDAGraph()
+            )
             for _, state in get_all_rng_states().items():
                 FullCudaGraphWrapper.cuda_graph[training_str].register_generator_state(state)
             torch.cuda.synchronize()
             storage = _GraphPlanStorage(
-                FullCudaGraphWrapper.cuda_graph[training_str], self._plan_bytes.get(training_str, 0)
+                FullCudaGraphWrapper.cuda_graph[training_str], self._plan_bytes.get(training_str, 0),
+                training=training,
             )
             capture_stream = get_shared_capture_stream()
+            storage.controller = controller
             with torch.cuda.graph(
                 FullCudaGraphWrapper.cuda_graph[training_str],
                 stream=capture_stream,
@@ -285,6 +305,12 @@ class FullCudaGraphWrapper:
                 FullCudaGraphWrapper.result[training_str] = self._run_with_plans(
                     storage, *args, **kwargs
                 )
+            if training and storage.overlap != self._overlap:
+                raise RuntimeError("FSDP overlap configuration changed since warmup")
+            if controller:
+                controller.prepare(storage.graph)
+                self._overlap_controller = controller
+                storage.graph.instantiate()
             if hasattr(storage.graph, "_ce_proxy"):
                 storage.graph._ce_proxy.finish_capture(storage.graph)
             storage.upload()
@@ -292,14 +318,19 @@ class FullCudaGraphWrapper:
             torch.distributed.barrier()
             logger.info(f'CUDA graph capture done for {training_str}!!!')
         if FullCudaGraphWrapper.cuda_graph[training_str] is None:
-            storage = _GraphPlanStorage()
+            storage = _GraphPlanStorage(training=training)
             FullCudaGraphWrapper.result[training_str] = self._run_with_plans(storage, *args, **kwargs)
+            if training:
+                self._overlap = storage.overlap
             self._plan_bytes[training_str] = max(self._plan_bytes.get(training_str, 0), storage.used)
         else:
             graph = FullCudaGraphWrapper.cuda_graph[training_str]
             if hasattr(graph, "_ce_proxy"):
                 graph._ce_proxy.replay(graph)
-            graph.replay()
+            if training and self._overlap_controller is not None:
+                self._overlap_controller.replay(graph)
+            else:
+                graph.replay()
         self.next_iter(training_str)
         return FullCudaGraphWrapper.result[training_str]
 
@@ -314,6 +345,9 @@ class FullCudaGraphWrapper:
     def reset_cuda_graph(self, stage=None):
         """Reset CUDA graph."""
         if stage is None or stage == 'training':
+            if self._overlap_controller is not None:
+                self._overlap_controller.close()
+                self._overlap_controller = None
             if FullCudaGraphWrapper.cuda_graph['training'] is not None:
                 del FullCudaGraphWrapper.cuda_graph['training']
                 FullCudaGraphWrapper.cuda_graph['training'] = None

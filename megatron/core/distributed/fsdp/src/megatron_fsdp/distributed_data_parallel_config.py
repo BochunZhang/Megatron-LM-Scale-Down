@@ -126,6 +126,9 @@ class DistributedDataParallelConfig:
     fsdp3_strong_sync: bool = False
     """Join FSDP streams and gate each layer on a GPU all-reduce across all ranks."""
 
+    fsdp_overlap_specification: Optional[str] = None
+    """Per-rank static overlap policy or inventory:<path> for a retained training graph."""
+
     fsdp3_launch_comm_first: bool = False
     """Wait for the FSDP-3 communication grid launch before submitting compute."""
 

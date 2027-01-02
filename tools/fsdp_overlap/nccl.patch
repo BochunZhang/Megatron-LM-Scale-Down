@@ -1,0 +1,309 @@
+--- a/src/include/multimem_queue.h
++++ b/src/include/multimem_queue.h
+@@ -39,6 +39,8 @@
+ };
+ struct MultimemPlanEntry {
+   mutable uint32_t ready;  // Only entry zero is used for the replay-local launch signal.
++  // One replay-local checkpoint per physical warp, shared by successive rounds.
++  mutable unsigned round, stopped, next[MultimemMaxCtas * 16];
+   MultimemTask task;
+   uint32_t pauseCycles, qos;
+ };
+@@ -48,6 +50,8 @@
+   unsigned* qos;
+   WarpLayout warps;
+   uint32_t* ready = nullptr;
++  unsigned* requests = nullptr;
++  bool resume = false;
+ };
+ ncclResult_t ncclGetMultimemQosAddress(unsigned** address);
+ void** ncclMultimemKernels(int* count);
+--- a/src/device/symmetric/primitives.cuh
++++ b/src/device/symmetric/primitives.cuh
+@@ -344,6 +344,8 @@
+ // A zero-cost default for ordinary symmetric kernels. Persistent queues
+ // specialize each warp's issue loop, keeping the payload and tail code shared.
+ struct SymkUnpaced {
++  __device__ __forceinline__ int skipped() const { return 0; }
++  __device__ __forceinline__ bool leave() const { return false; }
+   __device__ __forceinline__ void beginTiles(int, int) {}
+   __device__ __forceinline__ void afterLoads() {}
+   __device__ __forceinline__ void before() const {}
+@@ -404,6 +406,13 @@
+     cursor += (t % WARP_SIZE) * BytePerPack;
+     int nIters = (int)nChunks - (int)(t / WARP_SIZE);
+     pace.beginTiles(nIters, tn / WARP_SIZE);
++    // Reconstruct the circular cursor without reissuing completed stores.
++    int skip = pace.skipped();
++    if (skip < 0) return;
++    if (skip) {
++      cursor = nPreBytes + (cursor - nPreBytes + uintptr_t(skip) * tn * UnrollPacks * BytePerPack) % nMainBytes;
++      nIters -= skip * (tn / WARP_SIZE);
++    }
+     NVCC_PRAGMA_UNROLL_DISABLED
+     while (0 < nIters) {
+       if (cursor >= wrapAt) cursor -= nMainBytes;
+@@ -427,11 +436,13 @@
+         }
+       }
+       pace.after();
++      if (pace.leave()) return;
+       cursor += tn * UnrollPacks * BytePerPack;
+       nIters -= tn / WARP_SIZE;
+     }
+   } else {
+     pace.beginTiles(0, tn / WARP_SIZE);
++    if (pace.skipped() < 0) return;
+     nPreBytes = 0;
+     nSufBytes = nBytes;
+   }
+--- a/src/device/symmetric/reduce_scatter.cuh
++++ b/src/device/symmetric/reduce_scatter.cuh
+@@ -429,6 +429,13 @@
+     cursor += (t % WARP_SIZE) * BytePerPack;
+     int nIters = (int)nChunks - (int)(t / WARP_SIZE);
+     pace.beginTiles(nIters, tn / WARP_SIZE);
++    // Reconstruct the circular cursor without reissuing completed stores.
++    int skip = pace.skipped();
++    if (skip < 0) return;
++    if (skip) {
++      cursor = nPreBytes + (cursor - nPreBytes + uintptr_t(skip) * tn * UnrollPacks * BytePerPack) % nMainBytes;
++      nIters -= skip * (tn / WARP_SIZE);
++    }
+     NVCC_PRAGMA_UNROLL_DISABLED
+     while (0 < nIters) {
+       if (cursor >= wrapAt) cursor -= nMainBytes;
+@@ -444,11 +451,13 @@
+       for (int u = 0; u < UnrollPacks; u++) {
+         *reinterpret_cast<BytePack<BytePerPack>*>(outputUptr + cursor + u * WARP_SIZE * BytePerPack) = tmp[u];
+       }
++      if (pace.leave()) return;
+       cursor += tn * UnrollPacks * BytePerPack;
+       nIters -= tn / WARP_SIZE;
+     }
+   } else {
+     pace.beginTiles(0, tn / WARP_SIZE);
++    if (pace.skipped() < 0) return;
+     nPreBytes = 0;
+     nSufBytes = nBytes;
+   }
+--- a/src/device/persistent_multimem_ag_rs.cu
++++ b/src/device/persistent_multimem_ag_rs.cu
+@@ -75,6 +75,8 @@
+ // keep the next round of multimem instructions behind the flag check.
+ template<bool Pause, bool Qos>
+ struct Pace {
++  __device__ __forceinline__ int skipped() const { return 0; }
++  __device__ __forceinline__ bool leave() const { return false; }
+   __device__ __forceinline__ void beginTiles(int, int) {}
+   __device__ __forceinline__ void afterLoads() {}
+   unsigned* state;
+@@ -309,6 +311,7 @@
+ struct alignas(8) WarpPair {
+   uint64_t barrier;
+   int bound[2];
++  unsigned exitPair[2];
+ 
+   __device__ __forceinline__ unsigned address() {
+     return static_cast<unsigned>(__cvta_generic_to_shared(&barrier));
+@@ -338,26 +341,79 @@
+   unsigned phase = 1;
+   int remaining = 0, stride = 0;
+ 
+-  __device__ __forceinline__ PairedLoads(WarpPair* p, unsigned d) : pair(p), direction(d) {}
++  unsigned* requests;
++  unsigned* checkpoint;
++  unsigned* stopped;
++  int completed;
++  int start;
++  bool yield = false;
++
++  __device__ __forceinline__ PairedLoads(WarpPair* p, unsigned d, MultimemOptions options)
++      : pair(p), direction(d), requests(options.requests) {
++    unsigned slot = blockIdx.x * 16 + threadIdx.x / WARP_SIZE;
++    checkpoint = requests ? &options.plan->next[slot] : nullptr;
++    stopped = requests && !options.resume ? &options.plan->stopped : nullptr;
++    start = 0;
++    if (requests && options.resume) {
++      if (!(threadIdx.x % WARP_SIZE)) start = int(*checkpoint);
++      start = __shfl_sync(0xffffffff, start, 0);
++    }
++    completed = start;
++  }
++
++  __device__ __forceinline__ int skipped() const { return start; }
+ 
+   __device__ __forceinline__ void beginTiles(int bound, int step) {
+-    if (!pair) return;  // Unpaired task at the end of a mixed batch.
++    if (requests && !(threadIdx.x % WARP_SIZE)) *checkpoint = ~0u;
++    if (!pair) return;
+     if (threadIdx.x % WARP_SIZE == 0) {
+-      pair->bound[direction] = bound;
++      pair->bound[direction] = start < 0 ? 0 : bound - start * step;
+       pair->meet(0);
+-      remaining = min(bound, pair->bound[1 - direction]);
++      remaining = min(pair->bound[direction], pair->bound[1 - direction]);
+     }
+     remaining = __shfl_sync(0xffffffff, remaining, 0);
+     stride = step;
+   }
+ 
++  __device__ __forceinline__ bool poll() {
++    volatile unsigned* state = requests;
++    volatile unsigned* latch = stopped;
++    unsigned seen = 0;
++    for (;;) {
++      unsigned active = unsigned(state[0] != 0) | (unsigned(state[1] != 0) << 1);
++      if (!active) break;
++      if ((active & ~seen) & 1) atomicAdd(requests + 6, 1u);
++      if ((active & ~seen) & 2) atomicAdd(requests + 7, 1u);
++      seen |= active;
++      if (latch && (*latch || state[2])) return true;
++      __nanosleep(64);
++    }
++    return latch && (*latch || state[2]);
++  }
++
+   __device__ __forceinline__ void afterLoads() {
+-    if (remaining <= 0) return;
++    if (!requests && remaining <= 0) return;
+     __syncwarp();
+-    if (threadIdx.x % WARP_SIZE == 0) pair->meet(phase);
+-    __syncwarp();
++    int leaveNow = 0;
++    if (!(threadIdx.x % WARP_SIZE)) {
++      if (remaining > 0) {
++        if (requests && !direction) pair->exitPair[phase] = poll();
++        pair->meet(phase);
++        if (requests) leaveNow = pair->exitPair[phase];
++      } else if (requests) leaveNow = poll();
++    }
++    yield = __shfl_sync(0xffffffff, leaveNow, 0);
+     phase ^= 1;
+     remaining -= stride;
++    ++completed;
++  }
++
++  __device__ __forceinline__ bool leave() {
++    if (yield && !(threadIdx.x % WARP_SIZE)) {
++      *checkpoint = completed;
++      if (!atomicExch(stopped, 1u)) atomicAdd(requests + 8, 1u);
++    }
++    return yield;
+   }
+ };
+ 
+@@ -448,6 +504,19 @@
+                                              uint32_t count, MultimemOptions opts) {
+ #if __CUDA_ARCH__ >= 900
+   publishClusterReady(opts.ready);
++  auto cluster = cooperative_groups::this_cluster();
++  unsigned first = 0;
++  if (opts.requests) {
++    if (opts.resume) {
++      first = opts.plan->round;
++      if (first == ~0u) return;
++      if (!blockIdx.x && !threadIdx.x) atomicAdd(opts.requests + 9, 1u);
++    } else if (!threadIdx.x && !blockIdx.x) {
++      opts.plan->stopped = 0;
++      opts.plan->round = ~0u;
++    }
++    cluster.sync();
++  }
+   __shared__ Phase phase[2];
+   __shared__ WarpPair pairs[8];
+   __shared__ MultimemTask task[2];
+@@ -468,9 +537,9 @@
+   __syncthreads();
+   const unsigned nr = min(opts.rsPrefix, tail), na = tail - nr;
+   const unsigned lane = threadIdx.x / WARP_SIZE >= opts.warps.ag; // AG first
+-  splitBoundary(initial.args.kcomm.devComm);
++  if (!opts.resume) splitBoundary(initial.args.kcomm.devComm);
+   NVCC_PRAGMA_UNROLL_DISABLED
+-  for (unsigned i = 0; i < max(nr, na); ++i) {
++  for (unsigned i = first; i < max(nr, na); ++i) {
+     const bool both = i < nr && i < na;
+     if constexpr (Paired) {
+       if (both && threadIdx.x < opts.warps.ag) pairs[threadIdx.x].init();
+@@ -495,7 +564,7 @@
+       if (!opts.plan && !slice.tid) start = stamp();
+       if constexpr (Paired) {
+         auto* pair = both ? &pairs[slice.tid / WARP_SIZE] : nullptr;
+-        warpDispatch(phase[lane], task[lane], blockIdx.x, PairedLoads(pair, lane), slice);
++        warpDispatch(phase[lane], task[lane], blockIdx.x, PairedLoads(pair, lane, opts), slice);
+       } else {
+         warpWork(phase[lane], task[lane], slice, cycles, qos, opts.qos);
+       }
+@@ -506,6 +575,17 @@
+     }
+     if (!opts.plan && active && threadIdx.x == lane * opts.warps.ag * WARP_SIZE)
+       queue->slots()[idx].rows[blockIdx.x] = {start, stamp(), idx + 1, smId()};
++    if (opts.requests) {
++      cluster.sync();
++      if (!opts.resume && opts.plan->stopped) {
++        if (!blockIdx.x && !threadIdx.x) opts.plan->round = i;
++        return;
++      }
++      // Only the first resumed round has checkpoints.
++      if (opts.resume && !(threadIdx.x % WARP_SIZE)) {
++        opts.plan->next[blockIdx.x * 16 + threadIdx.x / WARP_SIZE] = 0;
++      }
++    }
+     splitBoundary(initial.args.kcomm.devComm);
+     if (!opts.plan && !blockIdx.x && !threadIdx.x) {
+       unsigned done = i + 1 < nr ? i + 1 : nr + min(i + 1, na);
+@@ -524,6 +604,12 @@
+ extern "C" __global__ __launch_bounds__(Threads, 1)
+ void ncclSymkDevKernel_Persistent_Multimem_Kernel_warp_mbarrier(
+     NCCL_GRID_CONSTANT const Phase initial, MultimemQueue* queue, uint32_t count, MultimemOptions opts) {
++  runWarpBatch<true>(initial, queue, count, opts);
++}
++
++extern "C" __global__ __launch_bounds__(Threads, 1)
++void fsdpOverlapResume(NCCL_GRID_CONSTANT const Phase initial, MultimemQueue* queue,
++                       uint32_t count, MultimemOptions opts) {
+   runWarpBatch<true>(initial, queue, count, opts);
+ }
+ 
+@@ -672,6 +758,11 @@
+   return ncclParamMultimemMbarrier() == 1;
+ }
+ 
++static thread_local unsigned* captureRequests;
++extern "C" __attribute__((visibility("default"))) void ncclFsdpOverlapV1(unsigned* requests) {
++  captureRequests = requests;
++}
++
+ ncclResult_t ncclLaunchMultimem(const ncclDevComm_t* dev, MultimemQueue* queue, uint32_t capacity, int ctas,
+                                 cudaStream_t stream, cudaEvent_t started, MultimemOptions options,
+                                 MultimemLaunchPolicy policy) {
+@@ -711,7 +802,9 @@
+   const int64_t domain = ncclParamMemSyncDomain();
+   if (domain != 0 && domain != 1) return ncclInvalidArgument;
+   MultimemLaunchAttrs attributes;
+-  attributes.configure(blocks, driver, policy, domain, ncclParamMultimemClusterSpread(), ncclParamMultimemPdl());
++  const bool controlled = captureRequests && options.plan && options.warps.ag;
++  attributes.configure(blocks, driver, policy, controlled ? 0 : domain,
++                       ncclParamMultimemClusterSpread(), !controlled && ncclParamMultimemPdl());
+   cudaLaunchConfig_t launch{};
+   launch.gridDim = dim3(blocks);
+   launch.blockDim = dim3(options.warps.ag ? (options.warps.ag + options.warps.rs) * WARP_SIZE : Threads);
+@@ -742,9 +835,18 @@
+ 
+   Phase initial{};
+   initPhase(initial, *dev, ctas);
++  if (captureRequests && options.plan && options.warps.ag) {
++    if (!started || !ncclMultimemWarpMbarrier()) return ncclInvalidUsage;
++    options.requests = captureRequests;
++  }
+   void* fifoArgs[] = {&initial, &queue, &capacity, &options};
+   void* planArgs[] = {&initial, &capacity, &options};
+   CUDACHECK(cudaLaunchKernelExC(&launch, kernel, options.plan && !options.warps.ag ? planArgs : fifoArgs));
+   if (reset) NCCLCHECK(recordReadyWait(stream, reset, options.ready, started));
++  if (options.requests) {
++    options.ready = nullptr;
++    options.resume = true;
++    CUDACHECK(cudaLaunchKernelExC(&launch, (const void*)fsdpOverlapResume, fifoArgs));
++  }
+   return ncclSuccess;
+ }
