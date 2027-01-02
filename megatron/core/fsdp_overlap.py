@@ -48,6 +48,34 @@ class _Params(ct.Structure):
     _fields_ = [("func", PTR), ("dims", ct.c_uint * 7), ("rest", PTR * 4)]
 
 
+def _serialize_programmatic(driver, handle, nodes, rows, attrs):
+    """Replace single-input PDL edges with completion edges before graph instantiation."""
+    rewrites = []
+    for i, row in enumerate(rows):
+        if len(row["parents"]) != 1 or not row.get("partial"):
+            continue
+        prev = row["parents"][0]
+        attr = attrs[prev, i]
+        if attr >> 16 != 1 or any(
+            rows[j].get("kind") != 0 or rows[j]["name"] in (PAIRED, RESUME)
+            for j in (prev, i)
+        ):
+            continue
+        rewrites.append((prev, i, attr))
+    if not rewrites:
+        return
+    count = len(rewrites)
+    src = (PTR * count)(*(nodes[a] for a, _, _ in rewrites))
+    dst = (PTR * count)(*(nodes[b] for _, b, _ in rewrites))
+    original = (ct.c_uint64 * count)(*(v for _, _, v in rewrites))
+    _check(driver.cuGraphRemoveDependencies_v2(handle, src, dst, original, ct.c_size_t(count)))
+    _check(driver.cuGraphAddDependencies_v2(handle, src, dst, None, ct.c_size_t(count)))
+    for _, i, attr in rewrites:
+        rows[i]["serialized_pdl"] = attr
+        del rows[i]["partial"]
+    logging.getLogger(__name__).info("FSDP overlap serialized %d foreground PDL edges", count)
+
+
 def _inventory(driver, graph):
     handle = PTR(graph.raw_cuda_graph())
     n = ct.c_size_t()
@@ -83,10 +111,13 @@ def _inventory(driver, graph):
     src, dst = (PTR * n.value)(), (PTR * n.value)()
     attributes = (ct.c_uint64 * n.value)()
     _check(edges(handle, src, dst, attributes, ct.byref(n)))
+    attrs = {}
     for a, b, attr in zip(src, dst, attributes):
         if attr:
+            attrs[ids[a], ids[b]] = attr
             rows[ids[b]].setdefault("partial", []).append(ids[a])
         rows[ids[b]]["parents"].append(ids[a])
+    _serialize_programmatic(driver, handle, nodes, rows, attrs)
     for row in rows:
         row["parents"].sort()
         row.get("partial", []).sort()

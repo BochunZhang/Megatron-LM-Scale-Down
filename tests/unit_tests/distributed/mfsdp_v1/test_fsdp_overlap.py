@@ -217,3 +217,20 @@ def test_capture_precedes_instantiation_and_replay(monkeypatch, enabled):
         ["prepare", "instantiate", "controlled", "controlled"] if enabled else ["plain", "plain"]
     )
     assert calls == ["warmup", "capture", *expected]
+
+
+def test_serialize_pdl_before_matching_repeated_kernels():
+    rows = dag()
+    for row in rows:
+        row["kind"] = 0
+    rows[6]["partial"] = [5]
+    rows[7]["partial"] = [2]
+    driver = Mock()
+    driver.cuGraphRemoveDependencies_v2.return_value = 0
+    driver.cuGraphAddDependencies_v2.return_value = 0
+    policy._serialize_programmatic(driver, 1, range(10, 18), rows, {(5, 6): 65537})
+    assert rows[6]["serialized_pdl"] == 65537 and "partial" not in rows[6]
+    assert rows[7]["partial"] == [2]
+    assert driver.cuGraphRemoveDependencies_v2.call_args.args[3][0] == 65537
+    assert driver.cuGraphAddDependencies_v2.call_args.args[3] is None
+    assert policy.compile_policy(rows, {6: "sm"})[1] == [(6, 2)]
