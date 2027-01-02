@@ -1542,6 +1542,15 @@ class _NCCLEPManager(_DispatchManager):
         self.static_shape = config.moe_ncclep_static_shape
         self.zero_copy = config.moe_ncclep_zero_copy
         self._zc_quant = self.zero_copy and bool(config.fp8 or config.fp4)
+        # With exhaustive routing host split metadata is constant, even on TE
+        # versions whose BF16 op fuser calls .tolist() inside graph capture.
+        self._fixed_splits = None
+        self._exhaustive = (
+            self.static_shape and not config.use_transformer_engine_op_fuser
+            and config.moe_grouped_gemm and not self.zero_copy and config.bf16
+            and not config.fp8 and not config.fp4 and config.tensor_model_parallel_size == 1
+            and self.router_topk == self.num_experts and self.rank_capacity_factor == 1.0
+        )
         if self.zero_copy and not self.static_shape:
             raise ValueError(
                 "moe_ncclep_zero_copy requires moe_ncclep_static_shape "
@@ -1552,7 +1561,7 @@ class _NCCLEPManager(_DispatchManager):
             # device (no host-side split narrowing): moe_grouped_gemm selects the grouped experts
             # and use_transformer_engine_op_fuser fuses FC1+act+FC2 over them (fp8/fp4 via the CuTe
             # DSL fused grouped MLP, bf16 via the op-fuser GroupedLinear grouped-tensor path).
-            if not (config.use_transformer_engine_op_fuser and config.moe_grouped_gemm):
+            if not self._exhaustive and not (config.use_transformer_engine_op_fuser and config.moe_grouped_gemm):
                 raise ValueError(
                     "moe_ncclep_static_shape=True requires BOTH use_transformer_engine_op_fuser "
                     "and moe_grouped_gemm (the fused grouped GEMM over device-side "
@@ -1702,6 +1711,16 @@ class _NCCLEPManager(_DispatchManager):
             recv_topk_weights=_NCCLEPManager._zc_recv_topk_weights_buf,
         )
         self.tokens_per_expert = tokens_per_expert.to(torch.int64)
+        if self._exhaustive:
+            rows = self.num_local_tokens * self.group.size()
+            if rows * self.num_local_experts != self._recv_capacity:
+                raise ValueError("Exhaustive NCCL-EP requires exact unpadded receive capacity")
+            if self._fixed_splits is None:
+                self._fixed_splits = torch.full(
+                    (self.num_local_experts,), rows, dtype=torch.int64, device="cpu"
+                )
+            torch._assert_async((self.tokens_per_expert == rows).all(), "Unexpected NCCL-EP expert count")
+            self.tokens_per_expert = self._fixed_splits
         # fp8 zero-copy: dispatched_probs aliases the recv_topk_weights symm buffer, which the
         # next layer's dispatch reuses; copy it out so it stays valid through this layer's backward.
         # bf16 gets a fresh per-call pool buffer (not shared), so no copy is needed.
