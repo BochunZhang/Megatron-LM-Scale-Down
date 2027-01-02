@@ -223,6 +223,10 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def _dynamic(name):
+    return name.startswith("nvjet_") or "flash" in name.lower() or "fmha" in name.lower()
+
+
 def _ptr(tensor):
     return PTR(tensor.data_ptr())
 
@@ -309,7 +313,7 @@ class OverlapController:
                 # Header = cursor, retired threads, size, launches. Rows pack launch thread count above the low action byte.
                 table = torch.tensor(
                     [[0, 0, len(plan), 0]] + [
-                        [(math.prod(self.spec["nodes"][i]["dims"][:6]) << 8) | a, b, 0, 0]
+                        [((0 if _dynamic(name) else math.prod(self.spec["nodes"][i]["dims"][:6])) << 8) | a, b, 0, 0]
                         for i, a, b in plan
                     ],
                     dtype=torch.int64,
@@ -357,8 +361,32 @@ class OverlapController:
                 if status:
                     raise RuntimeError(f"NVBit binding failed for node {index} {name}: {status}")
                 seen.add(params.func)
+        # Keep the original edges. Each successor with a completion dependency
+        # also waits for retirement, so repeated functions see the next ordinal.
+        handle = PTR(graph.raw_cuda_graph())
+        children = defaultdict(list)
+        for j, row in enumerate(rows):
+            for parent in row["parents"]:
+                if parent not in row.get("partial", []):
+                    children[parent].append(j)
+        finished = {}
+        for name, plan in self.plans.items():
+            if not _dynamic(name):
+                continue
+            for ordinal, (index, _, _) in enumerate(plan):
+                node = PTR()
+                _check(self.tool.fsdpFinishNode(
+                    handle, PTR(nodes[index]), ct.byref(node), _ptr(self.tables[name]),
+                    self.requests, self.mc, _ptr(self.active), int(self.measure), ordinal,
+                ))
+                finished[index] = node
+                for child in children[index]:
+                    dst = PTR(nodes[child])
+                    _check(self.driver.cuGraphAddDependencies_v2(
+                        handle, ct.byref(node), ct.byref(dst), None, ct.c_size_t(1)
+                    ))
         for i, r in self.edges:
-            src, dst = PTR(nodes[i]), PTR(nodes[r])
+            src, dst = finished.get(i, PTR(nodes[i])), PTR(nodes[r])
             _check(
                 self.driver.cuGraphAddDependencies_v2(
                     PTR(graph.raw_cuda_graph()), ct.byref(src), ct.byref(dst), None, ct.c_size_t(1)

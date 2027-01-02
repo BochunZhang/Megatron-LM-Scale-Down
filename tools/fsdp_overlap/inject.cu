@@ -33,6 +33,19 @@ extern "C" __device__ __noinline__ void fsdp_edge(int taken, Word* table, volati
   Word threads = row[0] >> 8;
   Word count = __popc(mask);
   Word total = atomicAdd(table + 1, count) + count;
+  if (!threads) {
+    // Blackwell cluster launch control can cancel CTA launches. No EXIT
+    // instruction exists for canceled CTAs. A dependent graph node retires
+    // the occurrence and clears the request after all surviving CTAs finish.
+    if (timing) {
+      Word end;
+      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(end));
+      atomicMax(row + 3, end);
+    } else if (total == count) {
+      change(local, mc, row[0] & 255, 1u);
+    }
+    return;
+  }
   // A mismatch remains visible in the header. Report it on the host.
   if (total != threads) return;
   if (timing) {

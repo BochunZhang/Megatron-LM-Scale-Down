@@ -90,3 +90,41 @@ extern "C" int fsdpStop(State* s, cudaStream_t stream) {
   TRY(cudaMemcpy(&expired, &s->expired, sizeof(expired), cudaMemcpyDeviceToHost));
   return expired ? -1 : 0;
 }
+
+// Dynamic grids have a data-dependent number of EXITs. CUDA completion
+// provides the exact end boundary, including on partial cluster stripes.
+using Word = unsigned long long;
+__global__ void finishDynamic(Word* table, unsigned* local, unsigned* mc,
+                              unsigned* active, int timing, unsigned ordinal) {
+  if (!*active) return;
+  if (table[0] != ordinal || !table[1]) {
+    table[3] = 1ULL << 60;
+    return;
+  }
+  Word clear = table[4 * (1 + ordinal) + 1];
+  if (!timing && clear) {
+    if (clear == 2) {
+      asm volatile("multimem.red.relaxed.sys.global.add.u32 [%0], %1;"
+                   :: "l"(mc + 1), "r"(~0u) : "memory");
+    } else atomicAdd(local + clear - 1, ~0u);
+  }
+  table[1] = 0;
+  ++table[3];
+  table[0] = ordinal + 1 == table[2] ? 0 : ordinal + 1;
+}
+
+extern "C" int fsdpFinishNode(cudaGraph_t graph, cudaGraphNode_t parent,
+    cudaGraphNode_t* node, Word* table, unsigned* local, unsigned* mc,
+    unsigned* active, int timing, unsigned ordinal) {
+  void* args[] = {&table, &local, &mc, &active, &timing, &ordinal};
+  cudaKernelNodeParams params{};
+  params.func = (void*)finishDynamic;
+  params.gridDim = dim3(1);
+  params.blockDim = dim3(1);
+  params.kernelParams = args;
+#if CUDART_VERSION >= 13000
+  return cudaGraphAddKernelNode(node, graph, &parent, nullptr, 1, &params);
+#else
+  return cudaGraphAddKernelNode(node, graph, &parent, 1, &params);
+#endif
+}
