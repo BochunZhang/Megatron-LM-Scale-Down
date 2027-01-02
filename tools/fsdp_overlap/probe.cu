@@ -122,9 +122,5 @@ extern "C" int fsdpFinishNode(cudaGraph_t graph, cudaGraphNode_t parent,
   params.gridDim = dim3(1);
   params.blockDim = dim3(1);
   params.kernelParams = args;
-#if CUDART_VERSION >= 13000
-  return cudaGraphAddKernelNode(node, graph, &parent, nullptr, 1, &params);
-#else
   return cudaGraphAddKernelNode(node, graph, &parent, 1, &params);
-#endif
 }
