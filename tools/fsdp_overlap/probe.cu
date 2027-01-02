@@ -63,8 +63,11 @@ __global__ void traffic(State* state, State* mc, unsigned rank, unsigned size, i
 
 #define TRY(call) do { auto r = (call); if (r != cudaSuccess) return int(r); } while (0)
 
-extern "C" int fsdpProbe(State* s, State* mc, int rank, int size, int ctas, int warps,
+extern "C" __attribute__((visibility("default")))
+int fsdpProbe(void* raw, void* multicast, int rank, int size, int ctas, int warps,
                          int busy, cudaStream_t stream) {
+  auto* s = static_cast<State*>(raw);
+  auto* mc = static_cast<State*>(multicast);
   TRY(cudaMemsetAsync(&s->ready, 0, 3 * sizeof(unsigned), stream));
   TRY(cudaStreamSynchronize(stream));
   cudaLaunchAttribute attrs[2]{};
@@ -84,7 +87,9 @@ extern "C" int fsdpProbe(State* s, State* mc, int rank, int size, int ctas, int 
   return 0;
 }
 
-extern "C" int fsdpStop(State* s, cudaStream_t stream) {
+extern "C" __attribute__((visibility("default")))
+int fsdpStop(void* raw, cudaStream_t stream) {
+  auto* s = static_cast<State*>(raw);
   TRY(cudaStreamSynchronize(stream));
   unsigned expired;
   TRY(cudaMemcpy(&expired, &s->expired, sizeof(expired), cudaMemcpyDeviceToHost));
