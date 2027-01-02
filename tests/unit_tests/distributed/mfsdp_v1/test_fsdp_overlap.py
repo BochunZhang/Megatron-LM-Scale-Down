@@ -234,3 +234,17 @@ def test_serialize_pdl_before_matching_repeated_kernels():
     assert driver.cuGraphRemoveDependencies_v2.call_args.args[3][0] == 65537
     assert driver.cuGraphAddDependencies_v2.call_args.args[3] is None
     assert policy.compile_policy(rows, {6: "sm"})[1] == [(6, 2)]
+
+
+def test_rebind_ignores_unrelated_launch_but_not_changed_target_shape():
+    old = dag()
+    for r in old:
+        r["dims"] = [1] * 7
+    new = [dict(parents=[])]
+    for row in old:
+        new.append(dict(row, parents=[p + 1 for p in row["parents"]]))
+    assert policy._rebind(old, new, {5: "sm", 6: "local"}) == {5: 6, 6: 7}
+    new[7]["dims"] = [2] * 7
+    assert policy._rebind(old, new, {5: "sm", 6: "local"}) == {5: 6}
+    with pytest.raises(RuntimeError, match="compatible"):
+        policy._rebind(old, new, {6: "sm"})

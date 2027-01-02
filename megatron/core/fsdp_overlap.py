@@ -219,12 +219,50 @@ def compile_policy(rows, actions):
     return plans, extra
 
 
+def _rebind(old, rows, actions):
+    """Match ordered kernel windows when unrelated MoE launches change between captures."""
+    def index(graph):
+        select = selector(graph)
+        pairs = [i for i, r in enumerate(graph) if r.get("name") == RESUME]
+        windows = defaultdict(list)
+        for i, row in enumerate(graph):
+            if "name" not in row:
+                continue
+            try:
+                prev, candidates, groups = select(i)
+            except ValueError:
+                continue
+            if len(candidates) != 1:
+                continue
+            resume = candidates[0]
+            batch = graph[resume]["parents"][0]
+            # Preserve the identities of both sides of the boundary and the
+            # communicating grid. Local node indices are not stable.
+            key = (
+                len(pairs), pairs.index(resume),
+                tuple((graph[j]["name"], tuple(graph[j]["dims"])) for j in (batch, prev, i)),
+                groups[row["name"]].index(i), len(groups[row["name"]]),
+            )
+            windows[key].append(i)
+        return windows
+
+    prior, current = index(old), index(rows)
+    matched = {}
+    for key, previous in prior.items():
+        new = current.get(key, [])
+        if len(previous) == len(new) == 1 and previous[0] in actions:
+            matched[previous[0]] = new[0]
+    if actions and not matched:
+        raise RuntimeError("No compatible foreground windows in the recaptured graph")
+    return matched
+
+
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def _dynamic(name):
-    return name.startswith("nvjet_") or "flash" in name.lower() or "fmha" in name.lower()
+    return name.startswith(("nvjet_", "cutlass3x_")) or "flash" in name.lower() or "fmha" in name.lower()
 
 
 def _ptr(tensor):
@@ -306,6 +344,32 @@ class OverlapController:
             raise RuntimeError("No LSA multicast window")
         self.tables = {}
         self.verify = True
+        _live = self
+
+    def prepare(self, graph):
+        """Check actual capture against the measured inventory before instantiation."""
+        import torch
+
+        nodes, rows = _inventory(self.driver, graph)
+        digest = _digest([self.config, rows])
+        if self.inventory:
+            data = dict(config=self.config, nodes=rows, digest=digest, targets=[], mode="measure")
+            self.path.write_text(json.dumps(data, indent=2))
+            return
+        if self.spec["digest"] != digest:
+            mapping = _rebind(self.spec["nodes"], rows, self.actions)
+            dropped = sorted(set(self.actions) - set(mapping))
+            self.path.with_suffix(".mapping.json").write_text(json.dumps(
+                dict(original=self.spec["digest"], captured=digest, mapped=mapping, dropped=dropped,
+                     nodes=rows), indent=2
+            ))
+            logging.getLogger(__name__).warning(
+                "FSDP recapture matched %d windows, omitted %d incompatible windows",
+                len(mapping), len(dropped),
+            )
+            self.actions = {j: self.actions[i] for i, j in mapping.items()}
+            self.spec.update(nodes=rows, digest=digest)
+            self.plans, self.edges = compile_policy(rows, self.actions)
         if not self.inventory and self.plans:
             self.tool = ct.CDLL(None)
             self.active = torch.zeros(1, device="cuda", dtype=torch.int32)
@@ -330,20 +394,6 @@ class OverlapController:
                         int(self.measure),
                     )
                 )
-        _live = self
-
-    def prepare(self, graph):
-        """Check actual capture against the measured inventory before instantiation."""
-        import torch
-
-        nodes, rows = _inventory(self.driver, graph)
-        digest = _digest([self.config, rows])
-        if self.inventory:
-            data = dict(config=self.config, nodes=rows, digest=digest, targets=[], mode="measure")
-            self.path.write_text(json.dumps(data, indent=2))
-            return
-        if self.spec["digest"] != digest:
-            raise RuntimeError("Training DAG changed since calibration")
         # Driver graph nodes are authoritative, including functions loaded by
         # another module with the same mangled name. Bind every distinct handle.
         ctx = PTR()
