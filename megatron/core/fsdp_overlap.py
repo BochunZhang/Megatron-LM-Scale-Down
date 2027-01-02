@@ -306,9 +306,12 @@ class OverlapController:
             self.tool = ct.CDLL(None)
             self.active = torch.zeros(1, device="cuda", dtype=torch.int32)
             for name, plan in self.plans.items():
-                # Header = cursor, retired threads, size, launches. Rows = enter, clear, start, end.
+                # Header = cursor, retired threads, size, launches. Rows pack launch thread count above the low action byte.
                 table = torch.tensor(
-                    [[0, 0, len(plan), 0]] + [[a, b, 0, 0] for _, a, b in plan],
+                    [[0, 0, len(plan), 0]] + [
+                        [(math.prod(self.spec["nodes"][i]["dims"][:6]) << 8) | a, b, 0, 0]
+                        for i, a, b in plan
+                    ],
                     dtype=torch.int64,
                     device="cuda",
                 )
@@ -478,7 +481,7 @@ class OverlapController:
         for name, table in self.tables.items():
             header, *values = table.tolist()
             if header[0] or header[1] or header[3] != header[2]:
-                raise RuntimeError("Incomplete NVBit retirement")
+                raise RuntimeError(f"Incomplete NVBit retirement {name[:100]} header={header}")
             for (i, _, _), (_, _, start, end) in zip(self.plans[name], values):
                 if i in self.actions:
                     if not 0 < start < end:
